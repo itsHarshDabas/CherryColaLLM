@@ -59,7 +59,7 @@ def _nvidia_vram() -> int:
         out = subprocess.run(
             [smi, "--query-gpu=memory.total",
              "--format=csv,noheader,nounits"],
-            capture_output=True, text=True, timeout=5).stdout
+            capture_output=True, **osdeps.UTF8, timeout=5).stdout
         return int(out.split()[0]) * 1024**2  # MiB
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return 0
@@ -89,7 +89,7 @@ def _windows_gpus() -> list[Gpu]:
            "{ '{0}|{1}|{2}' -f $_.Name, $_.PNPDeviceID, $_.AdapterRAM }")
     try:
         out = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command",
-                              cmd], capture_output=True, text=True,
+                              cmd], capture_output=True, **osdeps.UTF8,
                              timeout=20).stdout
     except (OSError, subprocess.SubprocessError):
         return []
@@ -130,6 +130,12 @@ def detect_gpus(pci: Path | None = None) -> list[Gpu]:
             size = int(vram) if vram.isdigit() else 0
         gpus.append(Gpu(vendor, size))
     return gpus
+
+
+def graphics_memory() -> int:
+    """Bytes on the biggest graphics card, 0 without one. Asks nvidia-smi
+    first: it answers at once, and Windows' own list takes a second."""
+    return _nvidia_vram() or max((g.vram for g in detect_gpus()), default=0)
 
 
 def package_installed(name: str) -> bool:

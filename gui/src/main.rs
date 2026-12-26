@@ -47,6 +47,8 @@ struct App {
     preset: String,
     web: bool,
     busy: bool,
+    /// What the answer is doing before its text comes ("Thinking…").
+    progress: String,
     stop: Arc<Mutex<Option<std::process::Child>>>,
     toast: String,
     focus_input: bool,
@@ -91,6 +93,7 @@ impl App {
             preset: "balanced".into(),
             web: false,
             busy: false,
+            progress: String::new(),
             stop: Arc::new(Mutex::new(None)),
             toast: String::new(),
             focus_input: true,
@@ -157,6 +160,7 @@ impl App {
         let id = chat.id;
         self.input.clear();
         self.busy = true;
+        self.progress = "Starting…".into();
         self.toast.clear();
         cli::ask(&self.tx, ctx, self.stop.clone(), id, q, files, history, web, model, preset);
     }
@@ -204,6 +208,11 @@ impl App {
             Event::Chunk(id, t) => {
                 if let Some(m) = self.chats.iter_mut().find(|c| c.id == id).and_then(|c| c.msgs.last_mut()) {
                     m.text.push_str(&t);
+                }
+            }
+            Event::Progress(id, t) => {
+                if self.chats.iter().any(|c| c.id == id) {
+                    self.progress = t;
                 }
             }
             Event::Done(id, err) => {
@@ -599,7 +608,10 @@ impl App {
                                     ui.set_max_width(ui.available_width());
                                     ui.add_space(4.0);
                                     if m.text.is_empty() && busy && i == last {
-                                        typing(ui);
+                                        ui.horizontal(|ui| {
+                                            typing(ui);
+                                            ui.label(RichText::new(&self.progress).size(13.5).color(MUTED));
+                                        });
                                     } else {
                                         render_markdown(ui, &m.text);
                                     }

@@ -111,7 +111,7 @@ def base_python() -> list[str] | None:
             out = subprocess.run(
                 [exe, *cmd[1:], "-c",
                  "import sys,venv;print(sys.version_info>=(3,9))"],
-                capture_output=True, text=True, timeout=30)
+                capture_output=True, **osdeps.UTF8, timeout=30)
         except (OSError, subprocess.SubprocessError):
             continue
         if out.returncode == 0 and out.stdout.strip() == "True":
@@ -366,6 +366,8 @@ def loaded_model() -> str | None:
 
 
 def _health(url: str) -> tuple[str, str]:
+    if osdeps.port_closed(url):
+        return "down", ""
     try:
         with urllib.request.urlopen(url.rstrip("/") + "/health",
                                     timeout=3) as resp:

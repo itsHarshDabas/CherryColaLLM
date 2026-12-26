@@ -1,14 +1,17 @@
 //! Running the `cherrycolallm` command and streaming what it prints.
 use eframe::egui;
 use serde_json::Value;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 pub enum Event {
     Chunk(u64, String),
+    /// What an answer is doing before its text comes: "Loading …", "Thinking…"
+    Progress(u64, String),
     Done(u64, Option<String>),
     Models(Result<Value, String>),
     Status(Result<Value, String>),
@@ -82,8 +85,12 @@ pub fn run_note(tx: &Sender<Event>, ctx: &egui::Context, args: &[&str]) {
     });
 }
 
+/// Someone pressed Stop, so the answer's process didn't fail: we ended it.
+static STOPPED: AtomicBool = AtomicBool::new(false);
+
 /// Kill the answer that's streaming.
 pub fn stop(slot: &Arc<Mutex<Option<Child>>>) {
+    STOPPED.store(true, Ordering::SeqCst);
     if let Ok(mut g) = slot.lock() {
         if let Some(c) = g.as_mut() {
             let _ = c.kill();
@@ -111,6 +118,41 @@ fn wait(slot: &Arc<Mutex<Option<Child>>>) -> bool {
     }
 }
 
+/// A line `ask` wrote on stderr: "(Thinking…)" says what is going on, and
+/// "CherryColaLLM: …" is for the person reading. The rest (warnings from
+/// Python, a traceback) is only worth showing when the command fails.
+enum Note {
+    Progress(String),
+    Message(String),
+    Other(String),
+}
+
+fn note(line: &str) -> Note {
+    let line = line.trim_end();
+    if let Some(inner) = line.strip_prefix('(').and_then(|l| l.strip_suffix(')')) {
+        Note::Progress(inner.to_string())
+    } else if let Some(text) = line.strip_prefix("CherryColaLLM: ") {
+        Note::Message(text.to_string())
+    } else {
+        Note::Other(line.to_string())
+    }
+}
+
+/// What to tell the person when an answer ends: None when all is well.
+fn outcome(ok: bool, stopped: bool, message: &str, other: &str) -> Option<String> {
+    if stopped {
+        return Some("Stopped.".into());
+    }
+    if !message.is_empty() {
+        return Some(message.to_string()); // also when ok: "The answer stopped because …"
+    }
+    if ok {
+        return None;
+    }
+    let last = other.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no reason given").trim();
+    Some(format!("CherryColaLLM stopped unexpectedly ({last}). Try again."))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn ask(
     tx: &Sender<Event>,
@@ -124,6 +166,7 @@ pub fn ask(
     model: Option<String>,
     preset: String,
 ) {
+    STOPPED.store(false, Ordering::SeqCst);
     let (tx, ctx) = (tx.clone(), ctx.clone());
     std::thread::spawn(move || {
         let fail = |e: String| {
@@ -156,14 +199,37 @@ pub fn ask(
             Err(e) => return fail(format!("could not run cherrycolallm: {e}. Is it installed?")),
         };
         let mut out = child.stdout.take();
-        let mut err_pipe = child.stderr.take();
+        let err_pipe = child.stderr.take();
         *slot.lock().unwrap() = Some(child);
+        let (err_tx, err_ctx) = (tx.clone(), ctx.clone());
         let err_thread = std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(p) = err_pipe.as_mut() {
-                let _ = p.read_to_string(&mut s);
+            // (message for the person, everything else)
+            let (mut message, mut other) = (String::new(), String::new());
+            let Some(pipe) = err_pipe else { return (message, other) };
+            let mut in_message = false;
+            for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+                let line = String::from_utf8_lossy(&line).into_owned();
+                let (to, text) = match note(&line) {
+                    Note::Progress(t) => {
+                        in_message = false;
+                        let _ = err_tx.send(Event::Progress(id, t));
+                        err_ctx.request_repaint();
+                        continue;
+                    }
+                    Note::Message(t) => {
+                        in_message = true;
+                        (&mut message, t)
+                    }
+                    // the lines after a message belong to it (an engine's log)
+                    Note::Other(t) if in_message => (&mut message, t),
+                    Note::Other(t) => (&mut other, t),
+                };
+                if !to.is_empty() {
+                    to.push('\n');
+                }
+                to.push_str(&text);
             }
-            s
+            (message, other)
         });
         if let Some(out) = out.as_mut() {
             let mut buf = [0u8; 1024];
@@ -187,13 +253,10 @@ pub fn ask(
                 }
             }
         }
-        let stopped_or_ok = wait(&slot);
-        let err = err_thread.join().unwrap_or_default().trim().to_string();
+        let ok = wait(&slot);
+        let (message, other) = err_thread.join().unwrap_or_default();
         let _ = std::fs::remove_file(&hist_path);
-        let _ = tx.send(Event::Done(
-            id,
-            if stopped_or_ok { None } else if err.is_empty() { Some("stopped".into()) } else { Some(err) },
-        ));
+        let _ = tx.send(Event::Done(id, outcome(ok, STOPPED.load(Ordering::SeqCst), message.trim(), &other)));
         ctx.request_repaint();
     });
 }
@@ -296,4 +359,25 @@ pub fn change_all(tx: &Sender<Event>, ctx: &egui::Context, cmds: Vec<Vec<String>
             ctx.request_repaint();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stderr_lines_are_sorted() {
+        assert!(matches!(note("(Thinking…)\r"), Note::Progress(t) if t == "Thinking…"));
+        assert!(matches!(note("CherryColaLLM: no model"), Note::Message(t) if t == "no model"));
+        assert!(matches!(note("Traceback (most recent call last):"), Note::Other(_)));
+    }
+
+    #[test]
+    fn an_answer_ends_with_a_reason_a_person_can_use() {
+        assert_eq!(outcome(true, false, "", "some warning"), None);
+        assert_eq!(outcome(true, false, "The answer stopped at your limit.", "").unwrap(), "The answer stopped at your limit.");
+        assert_eq!(outcome(false, true, "", "").unwrap(), "Stopped.");
+        let crash = outcome(false, false, "", "Traceback (most recent call last):\n  File x\nUnicodeEncodeError: no\n").unwrap();
+        assert_eq!(crash, "CherryColaLLM stopped unexpectedly (UnicodeEncodeError: no). Try again.");
+    }
 }

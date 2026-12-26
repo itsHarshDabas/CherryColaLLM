@@ -16,6 +16,7 @@ from . import osdeps
 from . import profiles
 
 __all__ = [
+    "AnswerCut",
     "BackendError",
     "BackendResult",
     "ThinkStripper",
@@ -45,6 +46,10 @@ class BackendError(Exception):
     """Expected backend failure (server down, HTTP error, bad payload)."""
 
 
+class AnswerCut(BackendError):
+    """The answer hit a length limit. What came before it is good to keep."""
+
+
 @dataclass
 class BackendResult:
     backend: str
@@ -62,6 +67,11 @@ class ThinkStripper:
         self.keep = keep
         self._buf = ""
         self._in_think = False
+
+    @property
+    def thinking(self) -> bool:
+        """Inside a <think> block right now, so nothing comes out."""
+        return self._in_think
 
     def feed(self, chunk: str) -> str:
         if self.keep:
@@ -146,6 +156,8 @@ def server_reachable(backend: str, cfg: config_mod.Config) -> bool:
         # engine is installed.
         return osdeps.which(cfg.llama_server) is not None
     base = cfg.ollama_url if backend == "ollama" else cfg.lmstudio_url
+    if osdeps.port_closed(base):
+        return False
     probe = "/api/version" if backend == "ollama" else "/v1/models"
     try:
         http_get_json(_url(base, probe), timeout=3)
@@ -358,8 +370,9 @@ def with_system_prompt(messages: list[dict], settings: dict) -> list[dict]:
 
 
 def prepare(backend: str, cfg: config_mod.Config, model: str,
-            settings: dict, on_status=None) -> None:
-    """Load the model with its settings where the engine needs that first."""
+            settings: dict, on_status=None, need: int = 0) -> None:
+    """Load the model with its settings where the engine needs that first.
+    ``need``: about how many tokens the question takes."""
     if backend == "airllm":
         from . import airllm
         try:
@@ -371,7 +384,8 @@ def prepare(backend: str, cfg: config_mod.Config, model: str,
         return
     from . import llamacpp
     try:
-        llamacpp.ensure_loaded(cfg, model, settings, on_status=on_status)
+        llamacpp.ensure_loaded(cfg, model, settings, on_status=on_status,
+                               need=need)
     except llamacpp.LlamaError as exc:
         raise BackendError(str(exc)) from exc
 
@@ -425,6 +439,9 @@ def _open_chat_stream(backend: str, cfg: config_mod.Config,
         try:
             detail = json.loads(exc.read().decode("utf-8")).get("error", "")
             if isinstance(detail, dict):
+                if detail.get("type") == "exceed_context_size_error":
+                    raise _TooLong(detail.get("n_prompt_tokens"),
+                                   detail.get("n_ctx")) from None
                 detail = detail.get("message", "")
         except (ValueError, OSError, AttributeError):
             pass
@@ -434,39 +451,85 @@ def _open_chat_stream(backend: str, cfg: config_mod.Config,
         raise BackendError(str(exc) or type(exc).__name__) from exc
 
 
+class _TooLong(BackendError):
+    """llama.cpp: the prompt alone is longer than the context."""
+
+    def __init__(self, tokens, context) -> None:
+        super().__init__(
+            f"That is too long for the model to read at once: {tokens} "
+            f"tokens, and its context is {context}. Attach or paste less, or "
+            f"raise Context length in the model's settings.")
+        self.tokens = tokens if isinstance(tokens, int) else 0
+
+
+class _NoEnd(BackendError):
+    """The stream stopped without the engine saying it was done."""
+
+    def __init__(self) -> None:
+        super().__init__("the connection closed early")
+
+
+class _Thinking:
+    """Wraps separately streamed reasoning in <think> tags, so that
+    ThinkStripper and --show-thinking treat every engine the same."""
+
+    def __init__(self) -> None:
+        self.on = False
+
+    def join(self, reasoning: str, content: str) -> str:
+        out = ""
+        if reasoning:
+            out += reasoning if self.on else "<think>" + reasoning
+            self.on = True
+        if content:
+            out += "</think>" + content if self.on else content
+            self.on = False
+        return out
+
+
 def _iter_ollama_text(resp):
+    """Text from Ollama's NDJSON. Raises AnswerCut when it ran out of room
+    and BackendError when the stream stops without saying it's done."""
     buf = b""
+    thinking = _Thinking()
+
+    def parse(line: bytes):
+        """(text, the closing object or None)"""
+        try:
+            obj = json.loads(line.decode("utf-8"))
+        except ValueError:
+            return "", None
+        if obj.get("error"):
+            raise BackendError(str(obj["error"]))
+        msg = obj.get("message") or {}
+        return (thinking.join(msg.get("thinking") or "",
+                              msg.get("content") or ""),
+                obj if obj.get("done") else None)
+
     for raw in resp:
         buf += bytes(raw)
         while b"\n" in buf:
             line, buf = buf.split(b"\n", 1)
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line.decode("utf-8"))
-            except ValueError:
-                continue
-            if obj.get("error"):
-                raise BackendError(str(obj["error"]))
-            content = obj.get("message", {}).get("content", "")
-            if content:
-                yield content
-            if obj.get("done"):
+            text, end = parse(line.strip())
+            if text:
+                yield text
+            if end is not None:
+                if end.get("done_reason") == "length":
+                    raise AnswerCut(end.get("eval_count"))
                 return
-    if buf.strip():
-        try:
-            obj = json.loads(buf.strip().decode("utf-8"))
-        except ValueError:
-            return
-        content = obj.get("message", {}).get("content", "")
-        if content:
-            yield content
+    text, end = parse(buf.strip())
+    if text:
+        yield text
+    if end is None:
+        raise _NoEnd()
 
 
 def _iter_lmstudio_text(resp):
+    """Text from an OpenAI-style event stream (llama.cpp, LM Studio, AirLLM).
+    Raises like _iter_ollama_text."""
     buf = ""
-    thinking = False
+    thinking = _Thinking()
+    reason = tokens = None
     for raw in resp:
         buf += bytes(raw).decode("utf-8", errors="replace")
         while "\n" in buf:
@@ -476,6 +539,8 @@ def _iter_lmstudio_text(resp):
                 continue
             data = line[len("data:"):].strip()
             if data == "[DONE]":
+                if reason == "length":
+                    raise AnswerCut(tokens)
                 return
             try:
                 obj = json.loads(data)
@@ -486,23 +551,86 @@ def _iter_lmstudio_text(resp):
                 msg = err.get("message", err) if isinstance(err, dict) else err
                 raise BackendError(str(msg))
             try:
-                d = obj["choices"][0]["delta"]
-                delta = d.get("content") or ""
-                reasoning = d.get("reasoning_content") or ""
+                choice = obj["choices"][0]
+                reason = choice.get("finish_reason") or reason
+                tokens = (obj.get("timings") or {}).get("predicted_n", tokens)
+                d = choice.get("delta") or {}
+                text = thinking.join(d.get("reasoning_content") or "",
+                                     d.get("content") or "")
             except (KeyError, TypeError, IndexError, AttributeError):
                 continue
-            # llama-server sends thinking separately; wrap it in <think>
-            # so ThinkStripper and --show-thinking treat it as usual.
-            if reasoning:
-                if not thinking:
-                    thinking = True
-                    yield "<think>"
-                yield reasoning
-            if delta:
-                if thinking:
-                    thinking = False
-                    yield "</think>"
-                yield delta
+            if text:
+                yield text
+    if reason == "length":
+        raise AnswerCut(tokens)
+    if reason is None:
+        raise _NoEnd()
+
+
+def _guess_tokens(messages: list[dict]) -> int:
+    """Roughly how many tokens these take, on the high side."""
+    return sum(len(m.get("content", "").encode("utf-8", "replace")) // 3
+               + 1500 * len(m.get("images") or []) for m in messages)
+
+
+def _fit_history(cfg: config_mod.Config, model: str, messages: list[dict],
+                 settings: dict, on_status=None) -> list[dict]:
+    """llama.cpp refuses a chat that is longer than its context, and cuts the
+    answer short when little is left: leave out the oldest messages."""
+    from . import llamacpp
+    room = llamacpp.prompt_room(llamacpp.loaded_context())
+    head = 1 if messages and messages[0].get("role") == "system" else 0
+    if room <= 0 or len(messages) - head < 3 or \
+            _guess_tokens(messages) <= room:
+        return messages
+    try:
+        count = _post_json(
+            _url(cfg.llamacpp_url, "/v1/chat/completions/input_tokens"),
+            {"model": model, "messages": _openai_images(
+                with_system_prompt(messages, settings))}, timeout=30)
+        tokens = int(count["input_tokens"])  # type: ignore[index]
+    except (BackendError, KeyError, TypeError, ValueError):
+        tokens = _guess_tokens(messages)  # an older llama-server
+    share = tokens / max(1, _guess_tokens(messages))
+    start = head
+    while tokens > room and start < len(messages) - 1:
+        tokens -= int(_guess_tokens(messages[start:start + 1]) * share) + 1
+        start += 1
+        while messages[start].get("role") != "user" and \
+                start < len(messages) - 1:  # chats start with a question
+            tokens -= int(_guess_tokens(messages[start:start + 1]) * share)
+            start += 1
+    if start > head and on_status:
+        on_status("Leaving out the oldest messages, the chat is long…")
+    return messages[:head] + messages[start:]
+
+
+def _cut_message(settings: dict, tokens) -> str:
+    """Why an answer stopped at a limit, and what to change."""
+    limit = settings.get("max_tokens", -1)
+    if limit >= 0 and (not isinstance(tokens, int) or tokens >= limit):
+        return (f"The answer stopped at your limit of {limit} tokens. Raise "
+                f"Max answer length in the model's settings for longer "
+                f"answers.")
+    return ("The answer stopped because the chat filled the model's context "
+            "(its short-term memory). Start a new chat, or raise Context "
+            "length in the model's settings.")
+
+
+def _broken_message(backend: str, cfg: config_mod.Config, model: str,
+                    detail: str) -> str:
+    """An engine that went away in the middle of an answer."""
+    if backend == "llamacpp":
+        from . import llamacpp
+        if llamacpp.crashed():
+            tail = llamacpp.log_tail()
+            return (f"llama.cpp crashed while {model} was answering, often "
+                    f"because memory ran out. Try again; if it happens again, "
+                    f"lower Context length or GPU layers in the model's "
+                    f"settings." + (f"\n{tail}" if tail else ""))
+    name = {"ollama": "Ollama", "lmstudio": "LM Studio",
+            "llamacpp": "llama.cpp", "airllm": "AirLLM"}.get(backend, backend)
+    return f"{name} stopped in the middle of the answer ({detail}). Try again."
 
 
 def iter_chat_chunks(backend, cfg, model, messages, settings=None,
@@ -514,12 +642,29 @@ def iter_chat_chunks(backend, cfg, model, messages, settings=None,
     """
     if settings is None:
         settings = profiles.effective(model)
-    prepare(backend, cfg, model, settings, on_status)
-    with _open_chat_stream(backend, cfg, model, messages, settings) as resp:
-        if backend == "ollama":
-            yield from _iter_ollama_text(resp)
-        else:
-            yield from _iter_lmstudio_text(resp)
+    # What can't be left out: the instructions (with web pages in them) and
+    # the question.
+    need = _guess_tokens([m for m in messages if m.get("role") == "system"]
+                         + messages[-1:])
+    prepare(backend, cfg, model, settings, on_status, need)
+    if backend == "llamacpp":
+        messages = _fit_history(cfg, model, messages, settings, on_status)
+    read = _iter_ollama_text if backend == "ollama" else _iter_lmstudio_text
+    try:
+        stream = _open_chat_stream(backend, cfg, model, messages, settings)
+    except _TooLong as exc:  # guessed too low: now the exact number is known
+        if "context_length" in settings or exc.tokens <= need:
+            raise
+        prepare(backend, cfg, model, settings, on_status, exc.tokens)
+        stream = _open_chat_stream(backend, cfg, model, messages, settings)
+    with stream as resp:
+        try:
+            yield from read(resp)
+        except AnswerCut as exc:
+            raise AnswerCut(_cut_message(settings, *exc.args)) from None
+        except (_NoEnd, OSError, http.client.HTTPException) as exc:
+            raise BackendError(_broken_message(
+                backend, cfg, model, str(exc) or type(exc).__name__)) from exc
 
 
 def remove_model(backend, cfg, model) -> None:
