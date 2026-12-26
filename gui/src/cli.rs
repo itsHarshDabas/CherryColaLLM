@@ -58,7 +58,8 @@ fn run_text(args: &[String]) -> Result<String, String> {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { "cherrycolallm failed".into() } else { err })
+        let err = err.strip_prefix("CherryColaLLM: ").unwrap_or(&err);
+        Err(if err.is_empty() { "cherrycolallm failed".into() } else { err.into() })
     }
 }
 

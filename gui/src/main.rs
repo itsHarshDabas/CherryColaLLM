@@ -89,6 +89,8 @@ struct App {
     prefs: Prefs,
     saved: Prefs,
     save_at: Option<Instant>,
+    /// The window has been checked against the screen's size.
+    fitted: bool,
     mark: Option<egui::TextureHandle>,
     // chats
     chats: Vec<Chat>,
@@ -155,6 +157,7 @@ impl App {
             model: Some(prefs.model.clone()).filter(|m| !m.is_empty()),
             prefs,
             save_at: None,
+            fitted: false,
             mark: texture(ctx, "mark", MARK_PNG),
             chats,
             cur,
@@ -191,6 +194,21 @@ impl App {
         app.refresh(ctx);
         cli::run_json_event(&app.tx, ctx, &["recommend", "--json"], Event::Recommend);
         app
+    }
+
+    /// On a small screen the window would reach under the taskbar, with the
+    /// box to write in: maximize it instead.
+    fn fit_screen(&mut self, ctx: &egui::Context) {
+        if self.fitted {
+            return;
+        }
+        let (screen, window) = ctx.input(|i| (i.viewport().monitor_size, i.viewport().inner_rect));
+        if let (Some(screen), Some(window)) = (screen, window) {
+            self.fitted = true;
+            if screen.y > 1.0 && (window.height() > screen.y - 90.0 || window.width() > screen.x) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
+        }
     }
 
     fn apply_prefs(&self, ctx: &egui::Context) {
@@ -685,6 +703,7 @@ fn open_folder(path: &std::path::Path) {
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.fit_screen(ctx);
         while let Ok(ev) = self.rx.try_recv() {
             self.handle(ev, ctx);
         }

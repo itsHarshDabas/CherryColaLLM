@@ -411,7 +411,7 @@ pub fn error_box(ui: &mut Ui, title: &str, text: &str) {
                 if !title.is_empty() {
                     ui.label(RichText::new(title).font(semibold(14.0)));
                 }
-                ui.add(egui::Label::new(RichText::new(text).size(13.5).color(p.text)).wrap());
+                ui.add(egui::Label::new(RichText::new(capitalize(text)).size(13.5).color(p.text)).wrap());
             });
         });
     });

@@ -621,7 +621,7 @@ impl App {
             if e == STOPPED {
                 ui.label(RichText::new("You stopped this answer.").size(13.5).color(p.faint));
             } else {
-                models::error_box(ui, if body.is_empty() { "No answer this time" } else { "The answer was cut off" }, &capitalize(e));
+                models::error_box(ui, if body.is_empty() { "No answer this time" } else { "The answer was cut off" }, e);
             }
             if last {
                 ui.add_space(8.0);
