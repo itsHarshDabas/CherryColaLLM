@@ -26,4 +26,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: cargo test --manifest-path gui/Cargo.toml
       - run: cargo build --manifest-path gui/Cargo.toml
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with: { python-version: '3.12' }
+      - name: Open the window
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env: { GH_TOKEN: '${{ github.token }}' }
+        run: |
+          pip install .
+          packaging\windows\check-window.ps1 gui\target\debug\cherrycolallm-gui.exe window.png
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os == 'Windows'
+        with: { name: window, path: 'window*.png', if-no-files-found: ignore }
