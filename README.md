@@ -212,6 +212,17 @@ cherrycolallm flag --remove --mirostat
 settings as flags, and restarts it when the model or a load setting
 changes. Its log is `~/.local/state/cherrycola/llama-server.log`.
 
+What you don't set, CherryColaLLM picks for a PC rather than a server:
+
+- **Context length:** 32768, 16384 or 8192 tokens, whichever fits next to the
+  model on the graphics card. llama-server alone would take everything the
+  model was trained for (262,144 for Qwen 3.5).
+- **Thinking:** at most half the context, and 8192 tokens, then the model is
+  told to answer. Change it with `cherrycolallm flag --reasoning-budget 20000`
+  (-1 for no limit).
+- **Copies of earlier chats in RAM:** a sixteenth of the RAM
+  (`--cache-ram`, in MB).
+
 ```sh
 cherrycolallm get Qwen/Qwen3-4B-GGUF:Q4_K_M   # GGUF from Hugging Face (resumes)
 cherrycolallm folder add ~/.lmstudio/models   # use GGUFs from any folder
@@ -336,4 +347,14 @@ network, no real `ollama` process. The spawn function is injectable
 ```sh
 cherrycolallm ask --attach report.docx --attach chart.png "Summarise this"
 cherrycolallm ask --history earlier.json "and the next step?"
+echo '{"history": [], "question": "hello"}' | cherrycolallm ask --chat-json -
 ```
+
+`--chat-json` is for programs (Grace Chat in the CottonCandy browser uses
+it): the conversation goes in on stdin, so it's never on a command line or in
+a file. Piped input and output are UTF-8 on every system.
+
+While `ask` works, stderr has one line per stage, in round brackets:
+`(Loading …)`, `(Reading …)`, `(Searching the web…)`, `(Thinking…)`. A line
+starting with `CherryColaLLM:` is for the person reading. With exit code 0 it
+says why the answer ended early (a length limit); otherwise what went wrong.

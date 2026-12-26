@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import config as config_mod
-from . import gguf, osdeps
+from . import gguf, osdeps, profiles
 
 __all__ = [
     "LlamaError",
@@ -57,6 +57,18 @@ NEEDS_IMATRIX = {"IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M",
 _GB = 1024**3
 _SPLIT = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$", re.I)
 _LOAD_TIMEOUT = 900  # a big model read from a slow disk
+
+# Context to load with when nobody set one, largest first. llama-server's own
+# default is everything the model was trained for: 262,144 tokens for Qwen
+# 3.5, which takes gigabytes, loads slowly, and lets a model that thinks in
+# circles go on for an hour.
+AUTO_CONTEXTS = (32768, 16384, 8192)
+_GROWN_CONTEXT = 131072  # the most a long question can make it grow to
+_STREAM_CONTEXT = 8192  # streaming from disk: every byte of RAM counts
+_SMALL_CARD = 3 * _GB  # less is shared memory, or not worth planning around
+_MOST_THINKING = 8192  # tokens
+_THINK_ENOUGH = ("I have thought about this for long enough. I will answer "
+                 "now, using the thinking above.")
 
 
 class LlamaError(Exception):
@@ -208,7 +220,7 @@ def server_caps(binary: str) -> set[str]:
     if key not in _CAPS:
         try:
             out = subprocess.run([path, "--help"], capture_output=True,
-                                 text=True, timeout=20)
+                                 **osdeps.UTF8, timeout=20)
             text = out.stdout + out.stderr
         except (OSError, subprocess.SubprocessError) as exc:
             raise LlamaError(f"could not run {binary}: {exc}") from exc
@@ -304,7 +316,7 @@ def server_options(binary: str) -> list[ServerOption]:
     if key not in _OPTIONS:
         try:
             out = subprocess.run([path, "--help"], capture_output=True,
-                                 text=True, timeout=20)
+                                 **osdeps.UTF8, timeout=20)
         except (OSError, subprocess.SubprocessError) as exc:
             raise LlamaError(f"could not run {binary}: {exc}") from exc
         _OPTIONS[key] = parse_help(out.stdout + out.stderr)
@@ -409,6 +421,70 @@ def build_args(path: Path, settings: dict, url: str, caps: set[str],
     return args
 
 
+def auto_context(info: gguf.ModelInfo, settings: dict, ram: int,
+                 vram: int) -> int:
+    """The context length to load a model with when none is set: the largest
+    of AUTO_CONTEXTS that fits next to the model on the graphics card (in RAM
+    without one), or that is small change next to the model itself. Never
+    more than the model was trained for."""
+    trained = info.context_length or AUTO_CONTEXTS[-1]
+    per_token = info.kv_bytes_per_token(settings.get("kv_cache_type", "f16"))
+    if settings.get("disk_stream") or not per_token:
+        return min(_STREAM_CONTEXT, trained)
+    size = total_size(info.path) if info.path.exists() else info.size
+    # Kept free: on the card, for the desktop, llama.cpp's work buffers and
+    # the 1 GB it leaves alone; in RAM, for the system and other programs.
+    room = (vram - 2 * _GB if vram >= _SMALL_CARD else ram // 2) - size
+    for ctx in AUTO_CONTEXTS:
+        if per_token * min(ctx, trained) <= max(room, size // 10):
+            return min(ctx, trained)
+    return min(AUTO_CONTEXTS[-1], trained)
+
+
+def _thinking_budget(ctx: int) -> int:
+    """Thinking may use half the context, so there is room to answer, and a
+    model that thinks in circles is told to get on with it."""
+    return min(ctx // 2, _MOST_THINKING)
+
+
+def prompt_room(ctx: int) -> int:
+    """Tokens a prompt may take, with room left to think and to answer."""
+    return ctx - _thinking_budget(ctx) - ctx // 8
+
+
+def pick_context(info: gguf.ModelInfo, settings: dict, need: int = 0) -> int:
+    """auto_context for this PC, or more when the question itself (say, with
+    a long document attached) needs ``need`` tokens."""
+    from . import hardware
+    ctx = auto_context(info, settings, config_mod.total_ram_bytes() or 0,
+                       hardware.graphics_memory())
+    most = _most_context(info)
+    while need > prompt_room(ctx) and ctx < most:
+        ctx = min(ctx * 2, most)
+    return ctx
+
+
+def _most_context(info: gguf.ModelInfo) -> int:
+    return min(info.context_length or AUTO_CONTEXTS[-1], _GROWN_CONTEXT)
+
+
+def auto_args(settings: dict, caps: set[str], ctx: int, ram: int) -> list[str]:
+    """Flags for what the user left alone, where llama-server's own defaults
+    suit a server and not a PC. ``ctx``: from pick_context, 0 if unknown."""
+    args = []
+    if "context_length" in settings:
+        ctx = settings["context_length"]
+    elif ctx:
+        args += ["-c", str(ctx)]
+    if "--cache-ram" in caps and ram:
+        # Copies of earlier chats kept in RAM, 8 GB of them by default.
+        args += ["--cache-ram", str(min(8192, max(256, ram // 16 // 1024**2)))]
+    if "--reasoning-budget-message" in caps and ctx:
+        args += ["--reasoning-budget", str(_thinking_budget(ctx)),
+                 "--reasoning-budget-message", _THINK_ENOUGH]
+    return args
+
+
 def _read_state() -> dict:
     try:
         data = json.loads(_state_file().read_text("utf-8"))
@@ -433,6 +509,23 @@ def loaded_model() -> str | None:
     return None
 
 
+def loaded_context() -> int:
+    """The context length the server was started with, 0 if unknown."""
+    ctx = _read_state().get("context")
+    return ctx if isinstance(ctx, int) else 0
+
+
+def crashed(wait: float = 2) -> bool:
+    """Whether the server this module started is gone (it can take a moment
+    to go down after it drops a connection)."""
+    deadline = time.monotonic() + wait
+    while loaded_model() is not None:
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.1)
+    return True
+
+
 def _spawn(args: list[str], log_path: Path):
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with open(log_path, "ab") as log:
@@ -442,6 +535,8 @@ def _spawn(args: list[str], log_path: Path):
 
 
 def _health(url: str) -> str:
+    if osdeps.port_closed(url):
+        return "down"
     try:
         with urllib.request.urlopen(url.rstrip("/") + "/health",
                                     timeout=3) as resp:
@@ -478,7 +573,7 @@ def stop() -> bool:
     return stopped
 
 
-def _log_tail(n: int = 6) -> str:
+def log_tail(n: int = 6) -> str:
     try:
         lines = log_file().read_text("utf-8", errors="replace").splitlines()
     except OSError:
@@ -488,27 +583,60 @@ def _log_tail(n: int = 6) -> str:
 
 def ensure_loaded(cfg: config_mod.Config, model: str, settings: dict,
                   spawn=_spawn, on_status=None,
-                  timeout: float = _LOAD_TIMEOUT) -> None:
-    """Make llama-server serve ``model`` with ``settings``; restart if needed."""
+                  timeout: float = _LOAD_TIMEOUT, need: int = 0) -> None:
+    """Make llama-server serve ``model`` with ``settings``; restart it if
+    needed. ``need``: tokens the question takes, which a context length
+    nobody set makes room for."""
     path = find_model(cfg, model)
     if path is None:
         raise LlamaError(f"no GGUF model named {model} in {models_dir(cfg)}")
+    state = _read_state()
+    pid = state.get("pid")
+    running = isinstance(pid, int) and _alive(pid)
+    # Asked for exactly this before: answer now, without asking llama-server
+    # for its flags and Windows for its graphics cards on every message.
+    wanted = {"path": str(path), "url": cfg.llamacpp_url,
+              "server": cfg.llama_server,
+              "settings": {k: v for k, v in settings.items()
+                           if k not in profiles.PER_REQUEST}}
+    raw = settings.get("llama_args") or {}
+    by_hand = raw.get("--ctx-size", raw.get("-c"))
+    if isinstance(by_hand, str) and by_hand.isdigit() and int(by_hand):
+        settings = {**settings, "context_length": int(by_hand)}
+    same = running and state.get("wanted") == wanted
+    fits = "context_length" in settings or \
+        need <= prompt_room(state.get("context") or 0) or \
+        state.get("context") == state.get("most_context")
+    if same and fits and _health(cfg.llamacpp_url) == "ok":
+        return
     caps = server_caps(cfg.llama_server)
+    try:
+        info = gguf.read_info(path)
+    except gguf.GGUFError:
+        info = None  # llama-server says better what is wrong with it
+    ctx, most = settings.get("context_length", 0), 0
+    if info is not None:
+        most = _most_context(info)
+        if not ctx:
+            ctx = pick_context(info, settings, need)
+            if same:  # it grew for an earlier question: don't shrink it
+                ctx = max(ctx, state.get("context") or 0)
     plan = None
-    if settings.get("disk_stream"):
-        plan = make_plan(gguf.read_info(path), settings)
+    if settings.get("disk_stream") and info is not None:
+        plan = make_plan(info, {**settings, "context_length": ctx})
+    # Later flags win, so everything the user set comes after ours.
     args = [osdeps.which(cfg.llama_server) or cfg.llama_server] + \
+        auto_args(settings, caps, ctx, config_mod.total_ram_bytes() or 0) + \
         build_args(path, settings, cfg.llamacpp_url, caps, plan, model)
     if settings.get("llama_args"):
         args += raw_args(settings["llama_args"],
                          server_options(cfg.llama_server))
-    state = _read_state()
-    pid = state.get("pid")
-    if isinstance(pid, int) and _alive(pid):
+    if running:
         if state.get("args") == args and _health(cfg.llamacpp_url) == "ok":
             return
         if on_status:
-            on_status(f"Reloading {model} with new settings…")
+            on_status(f"Reloading {model} to make room for a long question…"
+                      if same else f"Reloading {model} with new settings…")
         stop()
     elif _health(cfg.llamacpp_url) != "down":
         raise LlamaError(f"something else is using {cfg.llamacpp_url}; set "
@@ -521,7 +649,8 @@ def ensure_loaded(cfg: config_mod.Config, model: str, settings: dict,
         raise LlamaError(f"could not start llama-server: {exc}") from exc
     _state_file().parent.mkdir(parents=True, exist_ok=True)
     _state_file().write_text(json.dumps(
-        {"pid": proc.pid, "model": model, "args": args}), "utf-8")
+        {"pid": proc.pid, "model": model, "args": args, "wanted": wanted,
+         "context": ctx, "most_context": most}), "utf-8")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         status = _health(cfg.llamacpp_url)
@@ -529,9 +658,9 @@ def ensure_loaded(cfg: config_mod.Config, model: str, settings: dict,
             return
         if proc.poll() is not None:
             break
-        time.sleep(0.3)
+        time.sleep(0.1)
     stop()
-    tail = _log_tail()
+    tail = log_tail()
     raise LlamaError(f"llama-server could not load {model}"
                      + (f":\n{tail}" if tail else f" (see {log_file()})"))
 
@@ -582,8 +711,8 @@ def make_plan(info: gguf.ModelInfo, settings: dict,
     if vram is None:
         vram = max((g.vram for g in hardware.detect_gpus()), default=0)
     size = total_size(info.path) if info.path.exists() else info.size
-    ctx = settings.get("context_length") or min(info.context_length or 4096,
-                                                 8192)
+    ctx = settings.get("context_length") or auto_context(
+        info, settings, config_mod.total_ram_bytes() or ram, vram)
     kv = info.kv_bytes_per_token(settings.get("kv_cache_type", "f16")) * ctx
     layers = sorted(info.layer_bytes.items())
     n_layers = len(layers) or info.block_count

@@ -188,7 +188,7 @@ def _transcribe(path: Path, model: str = "") -> str:
                                 "-ac", "1", str(wav)], capture_output=True,
                                timeout=600)
             run = subprocess.run([cpp, "-m", model, "-f", str(wav), "-nt"],
-                                 capture_output=True, text=True, timeout=1800)
+                                 capture_output=True, **osdeps.UTF8, timeout=1800)
             if run.returncode == 0 and run.stdout.strip():
                 return run.stdout.strip()
             raise AttachError(f"whisper-cli failed: {run.stderr.strip()[-200:]}")
@@ -214,7 +214,7 @@ def _video(path: Path, whisper_model: str) -> Attachment:
     att = Attachment()
     with tempfile.TemporaryDirectory() as tmp:
         probe = subprocess.run([ffmpeg, "-i", str(path)], capture_output=True,
-                               text=True, timeout=60)
+                               **osdeps.UTF8, timeout=60)
         m = re.search(r"Duration: (\d+):(\d+):([\d.]+)", probe.stderr)
         seconds = (int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])) if m else 60
         every = max(1.0, seconds / VIDEO_FRAMES)

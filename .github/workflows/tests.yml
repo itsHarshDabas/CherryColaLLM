@@ -18,6 +18,18 @@ jobs:
       - run: pip install pytest
       - run: python -m pytest -q
 
+  # What the Windows app and the CottonCandy browser run: the frozen exe, with
+  # its output in a pipe.
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - run: pip install pyinstaller
+      - run: pyinstaller --onedir --name cherrycolallm --paths . --add-data "cherrycola/airllm_worker.py:cherrycola" packaging/windows/cherrycola_cli.py
+      - run: python packaging/windows/check_exe.py dist/cherrycolallm/cherrycolallm.exe
+
   gui:
     strategy:
       fail-fast: false

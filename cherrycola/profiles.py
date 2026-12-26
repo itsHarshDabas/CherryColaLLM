@@ -406,6 +406,8 @@ _HANDLED = {"system_prompt", "preset"}
 _LLAMACPP_SAMPLING = {"temperature", "top_k", "top_p", "min_p",
                       "repeat_penalty", "repeat_last_n", "presence_penalty",
                       "frequency_penalty", "seed", "stop", "max_tokens"}
+# Changing one of these never needs the model to be loaded again.
+PER_REQUEST = _LLAMACPP_SAMPLING | _HANDLED | {"keep_alive"}
 
 
 def ollama_request(settings: dict) -> tuple[dict, list[str]]:
