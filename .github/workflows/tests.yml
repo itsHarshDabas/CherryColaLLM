@@ -27,12 +27,8 @@ jobs:
       - uses: actions/setup-python@v5
         with: { python-version: '3.12' }
       - run: pip install pyinstaller
-      - run: pyinstaller --onefile --name cherrycolallm --paths . --add-data "cherrycola/airllm_worker.py:cherrycola" packaging/windows/cherrycola_cli.py
-      - run: python packaging/windows/check_exe.py dist/cherrycolallm.exe
-      - name: TEMP folder build timing
-        run: |
-          pyinstaller --onedir --distpath dist2 --name cherrycolallm --paths . --add-data "cherrycola/airllm_worker.py:cherrycola" packaging/windows/cherrycola_cli.py
-          python packaging/windows/check_exe.py dist2/cherrycolallm/cherrycolallm.exe
+      - run: pyinstaller --onedir --name cherrycolallm --paths . --add-data "cherrycola/airllm_worker.py:cherrycola" packaging/windows/cherrycola_cli.py
+      - run: python packaging/windows/check_exe.py dist/cherrycolallm/cherrycolallm.exe
 
   gui:
     strategy:

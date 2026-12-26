@@ -649,6 +649,9 @@ def iter_chat_chunks(backend, cfg, model, messages, settings=None,
     prepare(backend, cfg, model, settings, on_status, need)
     if backend == "llamacpp":
         messages = _fit_history(cfg, model, messages, settings, on_status)
+    if on_status:  # Ollama and LM Studio load the model in this step too
+        on_status("Waiting for the model…" if backend in (
+            "ollama", "lmstudio") else "Reading your message…")
     read = _iter_ollama_text if backend == "ollama" else _iter_lmstudio_text
     try:
         stream = _open_chat_stream(backend, cfg, model, messages, settings)

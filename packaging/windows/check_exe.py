@@ -1,7 +1,7 @@
 """Ask the built cherrycolallm.exe a question through pipes, the way the app
 and the browser do, against a stand-in for Ollama:
 
-    python packaging/windows/check_exe.py dist/cherrycolallm.exe
+    python packaging/windows/check_exe.py dist/cherrycolallm/cherrycolallm.exe
 
 The answer has characters that Windows' old code page can't write: they used
 to end the answer right there.
