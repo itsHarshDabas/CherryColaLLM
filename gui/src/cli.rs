@@ -12,7 +12,7 @@ pub enum Event {
     Chunk(u64, String),
     /// What an answer is doing before its text comes: "Loading …", "Thinking…"
     Progress(u64, String),
-    Done(u64, Option<String>),
+    Done(u64, Option<End>),
     Models(Result<Value, String>),
     Status(Result<Value, String>),
     Recommend(Result<Value, String>),
@@ -58,7 +58,8 @@ fn run_text(args: &[String]) -> Result<String, String> {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { "cherrycolallm failed".into() } else { err })
+        let err = err.strip_prefix("CherryColaLLM: ").unwrap_or(&err);
+        Err(if err.is_empty() { "cherrycolallm failed".into() } else { err.into() })
     }
 }
 
@@ -68,19 +69,6 @@ pub fn run_json_event(tx: &Sender<Event>, ctx: &egui::Context, args: &[&str], ma
     std::thread::spawn(move || {
         let r = run_text(&args).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::String(t)));
         let _ = tx.send(make(r));
-        ctx.request_repaint();
-    });
-}
-
-/// Run a command and show its one-line outcome.
-pub fn run_note(tx: &Sender<Event>, ctx: &egui::Context, args: &[&str]) {
-    let (tx, ctx, args) = (tx.clone(), ctx.clone(), strs(args));
-    std::thread::spawn(move || {
-        let note = match run_text(&args) {
-            Ok(t) => t.lines().next().unwrap_or("").to_string(),
-            Err(e) => format!("⚠ {e}"),
-        };
-        let _ = tx.send(Event::Note(note));
         ctx.request_repaint();
     });
 }
@@ -138,19 +126,28 @@ fn note(line: &str) -> Note {
     }
 }
 
-/// What to tell the person when an answer ends: None when all is well.
-fn outcome(ok: bool, stopped: bool, message: &str, other: &str) -> Option<String> {
+/// How an answer ended, when it didn't simply finish.
+#[derive(Debug, PartialEq)]
+pub enum End {
+    /// The person pressed Stop.
+    Stopped,
+    /// A length limit ended it. What came is good to keep.
+    Short(String),
+    Failed(String),
+}
+
+fn outcome(ok: bool, stopped: bool, message: &str, other: &str) -> Option<End> {
     if stopped {
-        return Some("Stopped.".into());
-    }
-    if !message.is_empty() {
-        return Some(message.to_string()); // also when ok: "The answer stopped because …"
+        return Some(End::Stopped);
     }
     if ok {
-        return None;
+        return Some(message).filter(|m| !m.is_empty()).map(|m| End::Short(m.into()));
+    }
+    if !message.is_empty() {
+        return Some(End::Failed(message.into()));
     }
     let last = other.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no reason given").trim();
-    Some(format!("CherryColaLLM stopped unexpectedly ({last}). Try again."))
+    Some(End::Failed(format!("CherryColaLLM stopped unexpectedly ({last}). Try again.")))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -170,7 +167,7 @@ pub fn ask(
     let (tx, ctx) = (tx.clone(), ctx.clone());
     std::thread::spawn(move || {
         let fail = |e: String| {
-            let _ = tx.send(Event::Done(id, Some(e)));
+            let _ = tx.send(Event::Done(id, Some(End::Failed(e))));
             ctx.request_repaint();
         };
         // `history` is everything before this question.
@@ -201,6 +198,9 @@ pub fn ask(
         let mut out = child.stdout.take();
         let err_pipe = child.stderr.take();
         *slot.lock().unwrap() = Some(child);
+        if STOPPED.load(Ordering::SeqCst) {
+            stop(&slot); // pressed while the command was starting
+        }
         let (err_tx, err_ctx) = (tx.clone(), ctx.clone());
         let err_thread = std::thread::spawn(move || {
             // (message for the person, everything else)
@@ -361,6 +361,27 @@ pub fn change_all(tx: &Sender<Event>, ctx: &egui::Context, cmds: Vec<Vec<String>
     });
 }
 
+type Reload = (&'static [&'static str], fn(Result<Value, String>) -> Event);
+
+/// Run a command that changes something, report it as a note, then reload
+/// what it changed.
+pub fn change_then(tx: &Sender<Event>, ctx: &egui::Context, args: &[&str], reload: Vec<Reload>) {
+    let (tx, ctx, args) = (tx.clone(), ctx.clone(), strs(args));
+    std::thread::spawn(move || {
+        let note = match run_text(&args) {
+            Ok(t) => t.lines().next().unwrap_or("").to_string(),
+            Err(e) => format!("⚠ {e}"),
+        };
+        let _ = tx.send(Event::Note(note));
+        ctx.request_repaint();
+        for (args, make) in reload {
+            let r = run_text(&strs(args)).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::String(t)));
+            let _ = tx.send(make(r));
+            ctx.request_repaint();
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,9 +396,10 @@ mod tests {
     #[test]
     fn an_answer_ends_with_a_reason_a_person_can_use() {
         assert_eq!(outcome(true, false, "", "some warning"), None);
-        assert_eq!(outcome(true, false, "The answer stopped at your limit.", "").unwrap(), "The answer stopped at your limit.");
-        assert_eq!(outcome(false, true, "", "").unwrap(), "Stopped.");
+        assert_eq!(outcome(true, false, "It stopped at your limit.", ""), Some(End::Short("It stopped at your limit.".into())));
+        assert_eq!(outcome(false, false, "No model.", "a warning"), Some(End::Failed("No model.".into())));
+        assert_eq!(outcome(false, true, "", ""), Some(End::Stopped));
         let crash = outcome(false, false, "", "Traceback (most recent call last):\n  File x\nUnicodeEncodeError: no\n").unwrap();
-        assert_eq!(crash, "CherryColaLLM stopped unexpectedly (UnicodeEncodeError: no). Try again.");
+        assert_eq!(crash, End::Failed("CherryColaLLM stopped unexpectedly (UnicodeEncodeError: no). Try again.".into()));
     }
 }

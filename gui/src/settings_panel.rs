@@ -8,14 +8,16 @@
 //! searchable. Changes are saved through `cherrycolallm set/unset/flag`, for
 //! this model or for all models.
 use crate::cli::{self, Event};
+use crate::models::short_name;
 use crate::theme::*;
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
+use crate::widgets::*;
+use eframe::egui::{self, Align, CornerRadius, Layout, Margin, RichText};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 
 const GROUPS: [(&str, &str); 5] = [("load", "Loading"), ("gpu", "GPU and memory"), ("rope", "Long context"), ("sampling", "Sampling"), ("other", "Behaviour")];
-const ENGINES: [(&str, &str, &str); 5] = [
+pub const ENGINES: [(&str, &str, &str); 5] = [
     ("auto", "Automatic", "Ollama when it's installed, else LM Studio's server, else the built-in llama.cpp."),
     ("ollama", "Ollama", "Easy downloads. Most load settings, but not every llama.cpp option."),
     ("llamacpp", "llama.cpp", "Built in. Every setting and llama.cpp option, requantizing and streaming big models from disk. Runs .gguf files where they are."),
@@ -61,7 +63,7 @@ fn slider_for(key: &str) -> Option<Slide> {
 
 fn slider_start(key: &str) -> Option<f64> {
     Some(match key {
-        "context_length" => 4096.0,
+        "context_length" => 8192.0,
         "batch_size" => 2048.0,
         "ubatch_size" => 512.0,
         "gpu_layers" => -1.0,
@@ -256,51 +258,41 @@ impl Panel {
 
     pub fn ui(&mut self, ui: &mut egui::Ui, tx: &Sender<Event>, ctx: &egui::Context, model: &str, backend_cfg: &str, backend: &str, on_engine: &mut Option<String>) {
         ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(RichText::new("Model settings").font(semibold(17.0)));
-                ui.label(RichText::new(if self.scope_all { "All models" } else { model }).size(12.5).color(MUTED));
-            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(ghost("×")).on_hover_text("Close (Ctrl+,)").clicked() {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if icon_button(ui, icon::X, "Close (Ctrl+,)", false, On::Page).clicked() {
                     self.open = false;
                 }
-                if ui.add(ghost("↺ Reset")).on_hover_text("Clear every setting here (back to engine defaults)").clicked() {
+                let tip = if self.scope_all { "Put every setting for all models back to the engine's defaults" } else { "Put every setting of this model back to its default" };
+                if icon_button(ui, icon::ARROW_COUNTER_CLOCKWISE, tip, false, On::Page).clicked() {
                     let mut a = vec!["unset".to_string()];
                     a.extend(self.scope(model));
                     cli::change(tx, ctx, a, self.reloads(model));
                 }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.label(RichText::new("Model settings").font(semibold(17.0)));
+                });
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(2.0);
         // scope
-        egui::Frame::new().fill(BG).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(3)).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                let w = (ui.available_width() - 3.0) / 2.0;
-                for (all, label, tip) in [(false, "This model", "Changes apply to the model picked at the top"), (true, "All models", "Defaults for every model; a model's own settings win")] {
-                    let on = self.scope_all == all;
-                    let b = egui::Button::new(RichText::new(label).size(13.0).color(if on { TEXT } else { MUTED }))
-                        .fill(if on { SURFACE2 } else { Color32::TRANSPARENT })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(w, 28.0));
-                    if ui.add(b).on_hover_text(tip).clicked() && !on {
-                        self.scope_all = all;
-                        self.ensure_loaded(tx, ctx, model, backend, true);
-                    }
-                }
-            });
-        });
+        if let Some(all) = segmented(ui, &[(false, "This model"), (true, "All models")], self.scope_all, ui.available_width()) {
+            self.scope_all = all;
+            self.ensure_loaded(tx, ctx, model, backend, true);
+        }
+        let about = if self.scope_all { "The starting point for every model. A model's own settings win.".to_string() } else { format!("Only for {}.", short_name(model)) };
+        ui.add(egui::Label::new(RichText::new(about).size(12.5).color(c().muted)).truncate());
         ui.add_space(6.0);
         // what the last change did; a fixed footer so rows never jump
-        egui::TopBottomPanel::bottom("panel-note")
+        egui::Panel::bottom("panel-note")
             .show_separator_line(false)
             .frame(egui::Frame::new().inner_margin(Margin { left: 0, right: 0, top: 8, bottom: 2 }))
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
+                let p = c();
                 let (text, color) = if self.note.is_empty() {
-                    ("Changes apply the next time the model loads.".to_string(), FAINT)
+                    ("Changes apply the next time the model loads.".to_string(), p.faint)
                 } else {
-                    (format!("{}  {}", if self.note_err { "⚠" } else { "✔" }, self.note.replace('\n', " ")), if self.note_err { AMBER } else { GREEN })
+                    (format!("{}  {}", if self.note_err { icon::WARNING } else { icon::CHECK }, self.note.replace('\n', " ")), if self.note_err { p.amber } else { p.green })
                 };
                 ui.add(egui::Label::new(RichText::new(&text).size(12.0).color(color)).truncate()).on_hover_text(&text);
             });
@@ -312,7 +304,7 @@ impl Panel {
                 ui.add_space(20.0);
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Reading settings…").color(MUTED));
+                    ui.label(RichText::new("Reading settings…").color(c().muted));
                 });
                 return;
             }
@@ -342,15 +334,15 @@ impl Panel {
                 if rows.is_empty() {
                     continue;
                 }
-                ui.add_space(14.0);
-                ui.label(RichText::new(title.to_uppercase()).size(11.0).color(FAINT).font(semibold(11.0)));
+                ui.add_space(18.0);
+                section(ui, title);
                 ui.add_space(2.0);
                 card().inner_margin(Margin::symmetric(12, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for (i, s) in rows.iter().enumerate() {
                         if i > 0 {
                             ui.add_space(2.0);
-                            ui.separator();
+                            rule(ui);
                         }
                         self.row(ui, tx, ctx, model, s, mine.get(s["key"].as_str().unwrap_or("")), eff.get(s["key"].as_str().unwrap_or("")), trained, layers, ctx_now);
                     }
@@ -358,7 +350,7 @@ impl Panel {
             }
             if hidden > 0 && engine != "llamacpp" {
                 ui.add_space(8.0);
-                ui.label(RichText::new(format!("{hidden} more settings work with the llama.cpp engine.")).size(12.5).color(MUTED));
+                ui.label(RichText::new(format!("{hidden} more settings work with the llama.cpp engine.")).size(12.5).color(c().muted));
             }
             if engine == "llamacpp" {
                 self.tools(ui, tx, ctx, model);
@@ -369,7 +361,8 @@ impl Panel {
     }
 
     fn engine_section(&mut self, ui: &mut egui::Ui, tx: &Sender<Event>, ctx: &egui::Context, backend_cfg: &str, on_engine: &mut Option<String>) {
-        ui.label(RichText::new("ENGINE").size(11.0).color(FAINT).font(semibold(11.0)));
+        ui.add_space(6.0);
+        section(ui, "Engine and folders");
         ui.add_space(2.0);
         card().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -378,7 +371,7 @@ impl Panel {
                 ui.label("Engine").on_hover_text(format!("What runs the model.\n\n{tip}"));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let cur = ENGINES.iter().find(|(k, _, _)| *k == backend_cfg).map(|e| e.1).unwrap_or("Automatic");
-                    egui::ComboBox::from_id_salt("panel-engine").selected_text(cur).width(150.0).show_ui(ui, |ui| {
+                    combo("panel-engine", cur, 150.0).show_ui(ui, |ui| {
                         for (k, l, h) in ENGINES {
                             if ui.selectable_label(k == backend_cfg, l).on_hover_text(h).clicked() && k != backend_cfg {
                                 *on_engine = Some(k.to_string());
@@ -387,25 +380,25 @@ impl Panel {
                     });
                 });
             });
-            ui.separator();
+            rule(ui);
             let n = self.folders.len() + 1;
             egui::CollapsingHeader::new(RichText::new(format!("Model folders  ·  {n} {}", if n == 1 { "folder" } else { "folders" })).size(14.0))
                 .id_salt("folders")
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Folders searched for GGUF models (for example LM Studio's). Models found here run with the llama.cpp engine.").size(12.0).color(MUTED));
+                    ui.label(RichText::new("Folders searched for GGUF models (for example LM Studio's). Models found here run with the llama.cpp engine.").size(12.0).color(c().muted));
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("CherryColaLLM").size(13.0));
-                        ui.add(egui::Label::new(RichText::new(&self.own_dir).size(12.0).color(MUTED)).truncate()).on_hover_text("Downloads and requantized models go here");
+                        ui.add(egui::Label::new(RichText::new(&self.own_dir).size(12.0).color(c().muted)).truncate()).on_hover_text("Downloads and requantized models go here");
                     });
                     for f in self.folders.clone() {
                         ui.horizontal(|ui| {
-                            if ui.add(ghost("−")).on_hover_text("Stop looking in this folder (nothing is deleted)").clicked() {
+                            if icon_button(ui, icon::MINUS, "Stop looking in this folder (nothing is deleted)", false, On::Page).clicked() {
                                 cli::change(tx, ctx, vec!["folder".into(), "remove".into(), f.clone()], vec![("folders", vec!["folder".into(), "list".into()])]);
                             }
                             ui.add(egui::Label::new(RichText::new(&f).size(12.5)).truncate()).on_hover_text(&f);
                         });
                     }
-                    if ui.add(secondary("Add folder…")).clicked() {
+                    if button(ui, Kind::Plain, icon::PLUS, "Add folder…").clicked() {
                         if let Some(d) = rfd::FileDialog::new().set_title("Add a folder of GGUF models").pick_folder() {
                             cli::change(tx, ctx, vec!["folder".into(), "add".into(), d.to_string_lossy().into_owned()], vec![("folders", vec!["folder".into(), "list".into()])]);
                         }
@@ -439,7 +432,7 @@ impl Panel {
                         _ => "Default".into(),
                     });
                     let mut pick: Option<Option<String>> = None;
-                    egui::ComboBox::from_id_salt(("set", &key)).selected_text(RichText::new(text).size(13.0)).width(130.0).show_ui(ui, |ui| {
+                    combo(("set", &key), RichText::new(text).size(13.0), 130.0).show_ui(ui, |ui| {
                         if ui.selectable_label(current.is_none(), "Default").clicked() {
                             pick = Some(None);
                         }
@@ -466,13 +459,13 @@ impl Panel {
         if key == "system_prompt" {
             let buf = self.text.entry(key.clone()).or_insert_with(|| own.map(to_arg).unwrap_or_default());
             ui.label(&label).on_hover_text(&tip);
-            ui.add(egui::TextEdit::multiline(buf).desired_rows(4).desired_width(f32::INFINITY).hint_text(RichText::new("You are a helpful assistant…").color(FAINT)));
+            ui.add(egui::TextEdit::multiline(buf).desired_rows(4).desired_width(f32::INFINITY).hint_text(RichText::new("You are a helpful assistant…").color(c().faint)));
             let text = buf.trim().to_string();
             ui.horizontal(|ui| {
-                if ui.add(primary("Save prompt")).clicked() {
+                if button(ui, Kind::Primary, "", "Save prompt").clicked() {
                     self.save(tx, ctx, model, &key, if text.is_empty() { None } else { Some(text.clone()) });
                 }
-                if own.is_some() && ui.add(ghost("Clear")).clicked() {
+                if own.is_some() && button(ui, Kind::Ghost, "", "Clear").clicked() {
                     self.save(tx, ctx, model, &key, None);
                 }
             });
@@ -494,12 +487,12 @@ impl Panel {
         ui.horizontal(|ui| {
             ui.label(&label).on_hover_text(&tip);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if own.is_some() && ui.add(ghost("↺")).on_hover_text("Back to the default").clicked() {
+                if own.is_some() && icon_button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Back to the default", false, On::Page).clicked() {
                     reset = true;
                     return;
                 }
                 // saved on Enter or when leaving the field
-                let r = ui.add(egui::TextEdit::singleline(buf).desired_width(150.0).hint_text(RichText::new(hint).color(FAINT)));
+                let r = ui.add(egui::TextEdit::singleline(buf).desired_width(150.0).hint_text(RichText::new(hint).color(c().faint)));
                 apply = r.lost_focus();
             });
         });
@@ -581,24 +574,26 @@ impl Panel {
         }
         if !is_set && !self.slide.contains_key(key) && eff.is_none() {
             text = "Default".into();
+            if key == "context_length" && self.loaded.1 == "llamacpp" {
+                text = "Automatic".into();
+                caption = "Set to what fits next to the model on this PC, 8K to 32K.".into();
+            }
         }
 
         ui.horizontal(|ui| {
             ui.label(label).on_hover_text(tip);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if is_set && ui.add(ghost("↺")).on_hover_text("Back to the default").clicked() {
+                if is_set && icon_button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Back to the default", false, On::Page).clicked() {
                     self.slide.remove(key);
                     self.save(tx, ctx, model, key, None);
                 }
-                ui.label(RichText::new(text).size(13.0).color(if is_set { ACCENT_HI } else { MUTED }));
+                ui.label(RichText::new(text).size(13.0).color(if is_set { c().accent_text } else { c().muted }));
             });
         });
         let mut commit = None;
         let saved = own.and_then(|v| v.as_f64());
+        let strong = is_set || self.slide.contains_key(key);
         ui.scope(|ui| {
-            ui.spacing_mut().slider_width = ui.available_width();
-            ui.visuals_mut().selection.bg_fill = ACCENT;
-            ui.visuals_mut().widgets.inactive.bg_fill = SURFACE2;
             if let Some(steps) = &steps {
                 let mut idx = steps
                     .iter()
@@ -610,7 +605,9 @@ impl Panel {
                     .map(|(i, _)| i)
                     .unwrap_or(0);
                 let before = idx;
-                let r = ui.add(egui::Slider::new(&mut idx, 0..=steps.len() - 1).show_value(false)).on_hover_text(tip);
+                let mut at = idx as f64;
+                let r = slider(ui, &mut at, 0.0, (steps.len() - 1) as f64, 1.0, strong, label);
+                idx = at as usize;
                 if idx != before {
                     self.slide.insert(key.to_string(), steps[idx]);
                 }
@@ -619,7 +616,7 @@ impl Panel {
                 }
             } else if let Some((lo, hi, step, _)) = range {
                 let mut v = value;
-                let r = ui.add(egui::Slider::new(&mut v, lo..=hi).step_by(step).show_value(false)).on_hover_text(tip);
+                let r = slider(ui, &mut v, lo, hi, step, strong, label);
                 // the slider snaps values to its step by itself; only a real move counts
                 let moved = (v - value).abs() > step / 2.0;
                 if moved {
@@ -632,7 +629,7 @@ impl Panel {
             }
         });
         if !caption.is_empty() {
-            ui.label(RichText::new(caption).size(11.5).color(FAINT));
+            ui.label(RichText::new(caption).size(11.5).color(c().faint));
         }
         if let Some(v) = commit {
             let s = if int { format!("{}", v.round() as i64) } else { format!("{v:.2}") };
@@ -641,17 +638,17 @@ impl Panel {
     }
 
     fn tools(&mut self, ui: &mut egui::Ui, tx: &Sender<Event>, ctx: &egui::Context, model: &str) {
-        ui.add_space(14.0);
-        ui.label(RichText::new("MODEL TOOLS").size(11.0).color(FAINT).font(semibold(11.0)));
+        ui.add_space(18.0);
+        section(ui, "Model tools");
         ui.add_space(2.0);
         card().inner_margin(Margin::symmetric(12, 10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if !self.info.is_empty() || !self.plan.is_empty() {
-                egui::Frame::new().fill(CODE_BG).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
+                egui::Frame::new().fill(c().code_bg).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(10, 8)).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for t in [&self.info, &self.plan] {
                         if !t.is_empty() {
-                            ui.add(egui::Label::new(RichText::new(t.trim()).monospace().size(12.0).color(MUTED)).wrap());
+                            ui.add(egui::Label::new(RichText::new(t.trim()).monospace().size(12.0).color(c().muted)).wrap());
                         }
                     }
                 })
@@ -665,26 +662,26 @@ impl Panel {
             ui.horizontal(|ui| {
                 ui.label("Requantize to").on_hover_text("Write a copy of this model at another precision. Lower numbers are smaller and faster but less accurate; Q4_K_M is the usual sweet spot, Q8_0 is near lossless. Starting from an already quantized model loses extra quality.");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(secondary("Quantize")).clicked() {
+                    if button(ui, Kind::Plain, "", "Quantize").clicked() {
                         self.note = format!("Quantizing {model} to {}… this can take a while.", self.quant);
                         self.note_err = false;
                         cli::change(tx, ctx, vec!["quantize".into(), "--allow-requantize".into(), "--".into(), model.into(), self.quant.clone()], vec![]);
                     }
-                    egui::ComboBox::from_id_salt("quant").selected_text(&self.quant).width(110.0).height(300.0).show_ui(ui, |ui| {
+                    combo("quant", &self.quant, 110.0).height(300.0).show_ui(ui, |ui| {
                         for q in QUANT_TYPES {
                             ui.selectable_value(&mut self.quant, q.to_string(), q);
                         }
                     });
                 });
             });
-            ui.separator();
+            rule(ui);
             let entry = |ui: &mut egui::Ui, buf: &mut String, label: &str, hint: &str, tip: &str| -> Option<String> {
                 ui.label(label).on_hover_text(tip);
                 let mut out = None;
                 ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(buf).desired_width(ui.available_width() - 70.0).hint_text(RichText::new(hint).color(FAINT)));
+                    let r = ui.add(egui::TextEdit::singleline(buf).desired_width(ui.available_width() - 70.0).hint_text(RichText::new(hint).color(c().faint)));
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.add(secondary("Go")).clicked() || enter) && !buf.trim().is_empty() {
+                    if (button(ui, Kind::Plain, "", "Go").clicked() || enter) && !buf.trim().is_empty() {
                         out = Some(buf.trim().to_string());
                     }
                 });
@@ -702,9 +699,9 @@ impl Panel {
     }
 
     fn raw_options(&mut self, ui: &mut egui::Ui, tx: &Sender<Event>, ctx: &egui::Context, model: &str, mine: &Map<String, Value>) {
-        ui.add_space(14.0);
-        ui.label(RichText::new("ALL LLAMA.CPP OPTIONS").size(11.0).color(FAINT).font(semibold(11.0)));
-        ui.label(RichText::new("Every llama-server option, read from the installed version. Hover one to see what it does.").size(12.0).color(MUTED));
+        ui.add_space(18.0);
+        section(ui, "Every llama.cpp option");
+        ui.label(RichText::new("Every llama-server option, read from the installed version. Hover one to see what it does.").size(12.0).color(c().muted));
         ui.add_space(4.0);
         let opts = match &self.options {
             None => {
@@ -712,12 +709,12 @@ impl Panel {
                 return;
             }
             Some(Err(e)) => {
-                ui.label(RichText::new(format!("llama-server not found: {e}")).color(AMBER).size(12.5));
+                ui.label(RichText::new(format!("llama-server not found: {e}")).color(c().amber).size(12.5));
                 return;
             }
             Some(Ok(o)) => o.clone(),
         };
-        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(RichText::new("🔎  Search options").color(FAINT)).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 7)));
+        ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(RichText::new("Search options").color(c().faint)).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 7)));
         let raw = mine.get("llama_args").and_then(|v| v.as_object()).cloned().unwrap_or_default();
         let q = self.search.trim().to_lowercase();
         let mut order: Vec<String> = vec![];
@@ -777,8 +774,8 @@ impl Panel {
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut pick: Option<Option<String>> = None;
-                    let shown = RichText::new(cur_text.clone().unwrap_or_else(|| "Default".into())).size(12.5).color(if is_set { ACCENT_HI } else { TEXT });
-                    egui::ComboBox::from_id_salt(("raw", &flag)).selected_text(shown).width(104.0).show_ui(ui, |ui| {
+                    let shown = RichText::new(cur_text.clone().unwrap_or_else(|| "Default".into())).size(12.5).color(if is_set { c().accent_text } else { c().text });
+                    combo(("raw", &flag), shown, 104.0).show_ui(ui, |ui| {
                         if ui.selectable_label(cur_text.is_none(), "Default").clicked() {
                             pick = Some(None);
                         }
@@ -789,7 +786,7 @@ impl Panel {
                         }
                     });
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(mono(&flag).color(if is_set { TEXT } else { MUTED })).truncate()).on_hover_text(&help);
+                        ui.add(egui::Label::new(mono(&flag).color(if is_set { c().text } else { c().muted })).truncate()).on_hover_text(&help);
                     });
                     if let Some(p) = pick {
                         let v = match p {
@@ -818,18 +815,18 @@ impl Panel {
             let (mut apply, mut reset) = (false, false);
             ui.horizontal(|ui| {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if is_set && ui.add(ghost("↺")).on_hover_text("Back to the default").clicked() {
+                    if is_set && icon_button(ui, icon::ARROW_COUNTER_CLOCKWISE, "Back to the default", false, On::Page).clicked() {
                         reset = true;
                     }
                     let r = ui.add(
                         egui::TextEdit::singleline(buf)
                             .desired_width(if is_set { 96.0 } else { 120.0 })
-                            .text_color(if is_set { ACCENT_HI } else { TEXT })
-                            .hint_text(RichText::new(if arg.is_empty() { "Default".to_string() } else { arg.clone() }).color(FAINT)),
+                            .text_color(if is_set { c().accent_text } else { c().text })
+                            .hint_text(RichText::new(if arg.is_empty() { "Default".to_string() } else { arg.clone() }).color(c().faint)),
                     );
                     apply = r.lost_focus();
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(egui::Label::new(mono(&flag).color(if is_set { TEXT } else { MUTED })).truncate()).on_hover_text(format!("{flag} {arg}\n\n{help}"));
+                        ui.add(egui::Label::new(mono(&flag).color(if is_set { c().text } else { c().muted })).truncate()).on_hover_text(format!("{flag} {arg}\n\n{help}"));
                     });
                 });
             });

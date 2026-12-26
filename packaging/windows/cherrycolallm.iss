@@ -1,19 +1,18 @@
 ; Inno Setup script: builds cherrycolallm-<version>-windows-x64-setup.exe.
 ; Per-user install (no admin prompt), adds the folder to the user's PATH.
-; Build:  iscc /DAppVersion=1.0 /DSourceExe=dist\cherrycolallm.exe /DGuiExe=gui\target\release\cherrycolallm-gui.exe /DLlamaDir=dist\llama.cpp packaging\windows\cherrycolallm.iss
-; LlamaDir is llama.cpp from packaging/fetch-llamacpp.sh: it goes in {app}\llama.cpp,
-; where cherrycolallm.exe looks for it (osdeps.bundled).
+; Build:  iscc /DAppVersion=1.0 /DCliDir=dist\cherrycolallm /DGuiExe=gui\target\release\cherrycolallm-gui.exe packaging\windows\cherrycolallm.iss
+; CliDir is PyInstaller's one-folder build (cherrycolallm.exe and _internal; a
+; one-file exe unpacks itself on every command, which the app runs a lot) with
+; packaging/fetch-llamacpp.sh's llama.cpp in it, where cherrycolallm.exe looks
+; for it (osdeps.bundled).
 #ifndef AppVersion
   #define AppVersion "0.0.0"
 #endif
 #ifndef GuiExe
   #define GuiExe "..\..\gui\target\release\cherrycolallm-gui.exe"
 #endif
-#ifndef LlamaDir
-  #define LlamaDir "..\..\dist\llama.cpp"
-#endif
-#ifndef SourceExe
-  #define SourceExe "..\..\dist\cherrycolallm.exe"
+#ifndef CliDir
+  #define CliDir "..\..\dist\cherrycolallm"
 #endif
 
 [Setup]
@@ -37,15 +36,15 @@ ChangesEnvironment=yes
 UninstallDisplayName=CherryColaLLM
 
 [Files]
-Source: "{#SourceExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#CliDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion isreadme
 Source: "{#GuiExe}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#LlamaDir}\*"; DestDir: "{app}\llama.cpp"; Flags: ignoreversion recursesubdirs
 ; The old command name still works.
-Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "cherrycola.exe"; Flags: ignoreversion
+Source: "{#CliDir}\cherrycolallm.exe"; DestDir: "{app}"; DestName: "cherrycola.exe"; Flags: ignoreversion
 
 [InstallDelete]
-; Drop the files of an older bundled llama.cpp before copying the new one.
+; Drop the files of an older version before copying the new ones.
+Type: filesandordirs; Name: "{app}\_internal"
 Type: filesandordirs; Name: "{app}\llama.cpp"
 
 [Icons]

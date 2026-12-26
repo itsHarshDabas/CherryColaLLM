@@ -105,21 +105,28 @@ jobs:
       - run: pip install pytest pyinstaller
       - run: python -m pytest -q
       - name: Build the chat window (Rust)
-        run: cargo build --release --manifest-path gui/Cargo.toml
+        run: |
+          rustup update stable --no-self-update
+          cargo build --release --manifest-path gui/Cargo.toml
+      # One folder, not one file: a one-file exe unpacks itself on every
+      # command, and runs as two processes, so stopping one can leave the
+      # other answering.
       # airllm_worker.py runs in the AirLLM Python, so it ships as a file.
-      - run: pyinstaller --onefile --name cherrycolallm --paths . --add-data "cherrycola/airllm_worker.py:cherrycola" packaging/windows/cherrycola_cli.py
+      - run: pyinstaller --onedir --name cherrycolallm --paths . --add-data "cherrycola/airllm_worker.py:cherrycola" packaging/windows/cherrycola_cli.py
+      - run: python packaging/windows/check_exe.py dist/cherrycolallm/cherrycolallm.exe
       - name: Get the bundled llama.cpp (Vulkan build, runs on the CPU too)
         shell: bash
-        run: packaging/fetch-llamacpp.sh windows dist/llama.cpp
+        run: packaging/fetch-llamacpp.sh windows dist/cherrycolallm/llama.cpp
       - name: Check the exe runs, and finds the bundled llama.cpp
         shell: pwsh
         run: |
-          dist\cherrycolallm.exe --help
-          dist\cherrycolallm.exe settings --list
-          dist\llama.cpp\llama-server.exe --version
+          Set-Location dist\cherrycolallm
+          .\cherrycolallm.exe --help
+          .\cherrycolallm.exe settings --list
+          .\llama.cpp\llama-server.exe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # No Ollama or LM Studio on the runner: auto must pick llama.cpp.
-          $s = dist\cherrycolallm.exe status --json | ConvertFrom-Json
+          $s = .\cherrycolallm.exe status --json | ConvertFrom-Json
           if ($s.backend -ne "llamacpp" -or -not $s.reachable) { Write-Error "bundled llama.cpp not found: $($s | ConvertTo-Json -Compress)"; exit 1 }
       - name: Build the installer
         shell: pwsh
@@ -128,15 +135,15 @@ jobs:
           if (-not (Get-Command iscc -ErrorAction SilentlyContinue)) { choco install innosetup -y --no-progress }
           $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
           if (-not $iscc) { $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
-          & $iscc "/DAppVersion=$v" "/DSourceExe=$PWD\dist\cherrycolallm.exe" "/DGuiExe=$PWD\gui\target\release\cherrycolallm-gui.exe" "/DLlamaDir=$PWD\dist\llama.cpp" "/O$PWD\installer" packaging\windows\cherrycolallm.iss
+          & $iscc "/DAppVersion=$v" "/DCliDir=$PWD\dist\cherrycolallm" "/DGuiExe=$PWD\gui\target\release\cherrycolallm-gui.exe" "/O$PWD\installer" packaging\windows\cherrycolallm.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Zip it, and fill in the Scoop manifest
         shell: pwsh
         run: |
           $v = "${{ needs.version.outputs.version }}"
           New-Item -ItemType Directory out | Out-Null
-          Copy-Item dist\cherrycolallm.exe, gui\target\release\cherrycolallm-gui.exe, packaging\windows\README.txt out\
-          Copy-Item -Recurse dist\llama.cpp out\llama.cpp
+          Copy-Item -Recurse dist\cherrycolallm\* out\
+          Copy-Item gui\target\release\cherrycolallm-gui.exe, packaging\windows\README.txt out\
           $zip = "cherrycolallm-$v-windows-x64.zip"
           Compress-Archive -Path out\* -DestinationPath $zip
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
