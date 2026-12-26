@@ -113,6 +113,7 @@ jobs:
       # other answering.
       # airllm_worker.py runs in the AirLLM Python, so it ships as a file.
       - run: pyinstaller --onedir --name cherrycolallm --paths . --add-data "cherrycola/airllm_worker.py:cherrycola" packaging/windows/cherrycola_cli.py
+      - run: python packaging/windows/check_exe.py dist/cherrycolallm/cherrycolallm.exe
       - name: Get the bundled llama.cpp (Vulkan build, runs on the CPU too)
         shell: bash
         run: packaging/fetch-llamacpp.sh windows dist/cherrycolallm/llama.cpp

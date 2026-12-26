@@ -9,11 +9,17 @@ from __future__ import annotations
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import urllib.parse
 from pathlib import Path
 
 WINDOWS = sys.platform == "win32"
+
+# For subprocess.run: programs' output as text, never decoded with Windows'
+# "ANSI" code page (which raises on bytes it doesn't know).
+UTF8 = {"encoding": "utf-8", "errors": "replace"}
 
 
 def _xdg(var: str, unix_default: str, windows_var: str) -> Path:
@@ -43,6 +49,48 @@ def runtime_dir() -> Path:
     if os.environ.get("XDG_RUNTIME_DIR"):
         return Path(os.environ["XDG_RUNTIME_DIR"]) / "cherrycola"
     return state_home() / "cherrycola"
+
+
+# ---- talking to other programs ----------------------------------------------------
+
+def utf8_stdio() -> None:
+    """Read and write UTF-8 when another program is on the other end.
+
+    Windows gives a piped Python the old "ANSI" code page (cp1252), which has
+    no emoji, arrows or most of the world's letters: writing one raises
+    UnicodeEncodeError and ends an answer in the middle. The app and the
+    browser both send and expect UTF-8.
+    """
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if stream is None or not hasattr(stream, "reconfigure"):
+            continue  # no console (a windowed build), or replaced by a test
+        if stream.isatty():
+            stream.reconfigure(errors="replace")
+        elif stream is sys.stdin:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        else:
+            stream.reconfigure(encoding="utf-8", errors="replace",
+                               newline="\n")
+
+
+def port_closed(url: str, timeout: float = 0.3) -> bool:
+    """True when ``url`` is on this computer and nothing listens there.
+
+    Windows keeps retrying a refused connection to localhost for about two
+    seconds, so asking a server that isn't running is slow. A server that is
+    running accepts at once, even while it's busy. Other hosts: False, ask
+    them properly.
+    """
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return False
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        socket.create_connection((host, port), timeout=timeout).close()
+    except OSError:
+        return True
+    return False
 
 
 # ---- finding programs -------------------------------------------------------------
@@ -148,7 +196,11 @@ def pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
-    return True
+    try:  # crashed, but its parent hasn't noticed yet
+        stat = Path(f"/proc/{pid}/stat").read_text("utf-8", "replace")
+        return stat.rpartition(")")[2].split()[0] != "Z"
+    except (OSError, IndexError):
+        return True
 
 
 def process_name(pid: int) -> str | None:
@@ -174,7 +226,7 @@ def process_name(pid: int) -> str | None:
     if shutil.which("ps"):  # macOS and BSDs have no /proc
         try:
             out = subprocess.run(["ps", "-p", str(pid), "-o", "comm="],
-                                 capture_output=True, text=True, timeout=5)
+                                 capture_output=True, **UTF8, timeout=5)
             name = out.stdout.strip()
             return Path(name).name if name else None
         except (OSError, subprocess.SubprocessError):
@@ -234,7 +286,7 @@ def _win_memory() -> tuple[int, int] | None:
 def _sysctl(name: str) -> int | None:
     try:
         out = subprocess.run(["sysctl", "-n", name], capture_output=True,
-                             text=True, timeout=5)
+                             **UTF8, timeout=5)
         return int(out.stdout.strip())
     except (OSError, subprocess.SubprocessError, ValueError):
         return None

@@ -20,7 +20,7 @@ mod store;
 mod theme;
 mod widgets;
 
-use cli::Event;
+use cli::{End, Event};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, CornerRadius, Key, Modifiers, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use models::Model;
 use serde_json::Value;
@@ -289,7 +289,7 @@ impl App {
         store::save(chat); // so a crash can't lose the question
         let id = chat.id;
         self.input.clear();
-        self.progress.clear();
+        self.progress = "Starting…".into();
         self.to_bottom = 3;
         self.answering = Some(Answering { chat: id, since: Instant::now(), stopping: false });
         self.sort_chats();
@@ -396,18 +396,20 @@ impl App {
                     m.text.push_str(&t);
                 }
             }
-            Event::Done(id, err) => {
+            Event::Done(id, end) => {
                 let (took, stopped) = self.answering.take().map_or((0.0, false), |a| (a.since.elapsed().as_secs_f32(), a.stopping));
                 self.progress.clear();
-                let err = match err {
-                    _ if stopped => Some(STOPPED.to_string()),
-                    Some(e) if e == STOPPED => Some("CherryColaLLM's command quit without saying why. Try again, or pick a smaller model.".into()),
-                    e => e,
+                let (error, note) = match end {
+                    _ if stopped => (Some(STOPPED.to_string()), None),
+                    Some(End::Stopped) => (Some(STOPPED.to_string()), None),
+                    Some(End::Failed(e)) => (Some(e), None),
+                    Some(End::Short(why)) => (None, Some(why)),
+                    None => (None, None),
                 };
                 if let Some(c) = self.chats.iter_mut().find(|c| c.id == id) {
                     if let Some(m) = c.msgs.last_mut().filter(|m| m.who == Who::Ai) {
                         m.secs = took;
-                        m.error = err;
+                        (m.error, m.note) = (error, note);
                         m.text.truncate(m.text.trim_end().len());
                     }
                     c.updated = store::now_ms();
@@ -668,6 +670,9 @@ fn engine_name(key: &str) -> &'static str {
 }
 
 fn capitalize(s: &str) -> String {
+    if s.starts_with("llama") {
+        return s.into(); // llama.cpp and llama-server are names
+    }
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }

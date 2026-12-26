@@ -63,7 +63,7 @@ fn slider_for(key: &str) -> Option<Slide> {
 
 fn slider_start(key: &str) -> Option<f64> {
     Some(match key {
-        "context_length" => 4096.0,
+        "context_length" => 8192.0,
         "batch_size" => 2048.0,
         "ubatch_size" => 512.0,
         "gpu_layers" => -1.0,
@@ -574,6 +574,10 @@ impl Panel {
         }
         if !is_set && !self.slide.contains_key(key) && eff.is_none() {
             text = "Default".into();
+            if key == "context_length" && self.loaded.1 == "llamacpp" {
+                text = "Automatic".into();
+                caption = "Set to what fits next to the model on this PC, 8K to 32K.".into();
+            }
         }
 
         ui.horizontal(|ui| {

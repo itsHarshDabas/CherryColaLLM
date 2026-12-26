@@ -308,6 +308,99 @@ def test_ensure_loaded_restarts_on_new_settings(cfg, monkeypatch):
         llamacpp.ensure_loaded(cfg, "other", {}, spawn=spawn)
 
 
+def _model(size_gb, layers, kv_heads, head, kv_layers=0, trained=262144):
+    return gguf.ModelInfo(
+        path=Path("missing.gguf"), size=int(size_gb * 1024**3),
+        block_count=layers, context_length=trained, embedding_length=4096,
+        head_count=4096 // head, head_count_kv=kv_heads, key_length=head,
+        value_length=head, kv_layers=kv_layers)
+
+
+def test_auto_context_fits_the_card():
+    gb = 1024**3
+    # Qwen 3.5 9B Q4 on an 8 GB card: 8 of its 32 layers cache K and V.
+    qwen = _model(5.7, 32, 4, 256, kv_layers=8)
+    assert llamacpp.auto_context(qwen, {}, 16 * gb, 8 * gb) == 16384
+    assert llamacpp.auto_context(qwen, {}, 32 * gb, 16 * gb) == 32768
+    # An 8B where every layer does: more would push layers off the card.
+    dense = _model(5.0, 36, 8, 128)
+    assert llamacpp.auto_context(dense, {}, 16 * gb, 8 * gb) == 8192
+    assert llamacpp.auto_context(dense, {}, 16 * gb, 12 * gb) == 32768
+    # No card worth the name: RAM decides.
+    assert llamacpp.auto_context(dense, {}, 16 * gb, 1 * gb) == 16384
+    assert llamacpp.auto_context(dense, {}, 8 * gb, 0) == 8192
+    # Never more than it was trained for.
+    small = _model(1.0, 22, 4, 64, trained=2048)
+    assert llamacpp.auto_context(small, {}, 64 * gb, 24 * gb) == 2048
+    assert llamacpp.auto_context(qwen, {"disk_stream": True}, 64 * gb,
+                                 24 * gb) == 8192
+
+
+def test_auto_args_leave_the_users_choices_alone():
+    gb = 1024**3
+    caps = NEW_CAPS | {"--cache-ram", "--reasoning-budget-message"}
+    args = llamacpp.auto_args({}, caps, 16384, 16 * gb)
+    assert args[:6] == ["-c", "16384", "--cache-ram", "1024",
+                        "--reasoning-budget", "8192"]
+    args = llamacpp.auto_args({"context_length": 4096}, caps, 16384, 16 * gb)
+    assert "-c" not in args
+    assert args[args.index("--reasoning-budget") + 1] == "2048"
+    # an older llama-server without those flags
+    assert llamacpp.auto_args({}, OLD_CAPS, 16384, 16 * gb) == ["-c", "16384"]
+
+
+def test_the_context_grows_for_a_long_question(cfg, monkeypatch):
+    from cherrycola import hardware
+    write(Path(cfg.models_dir) / "m.gguf", ctx=262144)
+    monkeypatch.setattr(llamacpp, "server_caps", lambda b: NEW_CAPS)
+    monkeypatch.setattr(hardware, "graphics_memory", lambda: 0)
+    monkeypatch.setattr(config_mod, "total_ram_bytes", lambda: 0)
+    up = {"on": False}
+    monkeypatch.setattr(llamacpp, "_health",
+                        lambda url: "ok" if up["on"] else "down")
+    monkeypatch.setattr(llamacpp, "_alive", lambda pid: up["on"])
+    monkeypatch.setattr(llamacpp, "stop", lambda: up.update(on=False))
+    contexts = []
+
+    def spawn(args, log):
+        up["on"] = True
+        contexts.append(int(args[args.index("-c") + 1]))
+        return SimpleNamespace(pid=4242, poll=lambda: None)
+
+    for need in (10, 20_000, 10, 10_000_000, 10_000_000):
+        llamacpp.ensure_loaded(cfg, "m", {}, spawn=spawn, need=need)
+    # 8192 at first, once more for the document, kept after it, then the most
+    assert contexts == [8192, 32768, 131072]
+    assert llamacpp.loaded_context() == 131072
+
+
+def test_hybrid_models_cache_only_their_attention_layers(tmp_path):
+    whole = gguf.read_info(write(tmp_path / "a.gguf", layers=4))
+    mixed = gguf.read_info(write(tmp_path / "b.gguf", layers=4,
+                                 recurrent={0, 1, 2}))
+    assert mixed.kv_layers == 1 and whole.kv_layers == 0
+    assert mixed.kv_bytes_per_token() * 4 == whole.kv_bytes_per_token()
+
+
+def test_a_loaded_model_answers_without_asking_around(cfg, monkeypatch):
+    write(Path(cfg.models_dir) / "m.gguf")
+    asked = []
+    monkeypatch.setattr(llamacpp, "server_caps",
+                        lambda b: asked.append(1) or NEW_CAPS)
+    up = {"on": False}
+    monkeypatch.setattr(llamacpp, "_health",
+                        lambda url: "ok" if up["on"] else "down")
+    monkeypatch.setattr(llamacpp, "_alive", lambda pid: up["on"])
+
+    def spawn(args, log):
+        up["on"] = True
+        return SimpleNamespace(pid=4242, poll=lambda: None)
+
+    for settings in ({"temperature": 0.1}, {"temperature": 0.9, "seed": 1}):
+        llamacpp.ensure_loaded(cfg, "m", settings, spawn=spawn)
+    assert len(asked) == 1
+
+
 def test_ensure_loaded_reports_the_log(cfg, monkeypatch):
     write(Path(cfg.models_dir) / "m.gguf")
     monkeypatch.setattr(llamacpp, "server_caps", lambda b: NEW_CAPS)

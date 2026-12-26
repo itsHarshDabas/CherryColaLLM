@@ -27,6 +27,8 @@ Add-Type @"
 using System; using System.Runtime.InteropServices;
 public static class Win {
   [StructLayout(LayoutKind.Sequential)] public struct Rect { public int L, T, R, B; }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -35,7 +37,7 @@ public static class Win {
 "@
 function Save-Window($path) {
     $r = New-Object Win+Rect
-    [Win]::GetWindowRect($p.MainWindowHandle, [ref]$r) | Out-Null
+    [Win]::GetWindowRect($h, [ref]$r) | Out-Null
     $bmp = New-Object Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
     $g = [Drawing.Graphics]::FromImage($bmp)
     $g.CopyFromScreen($r.L, $r.T, 0, 0, $bmp.Size)
@@ -46,18 +48,24 @@ function Save-Window($path) {
     return $r, $seen.Count
 }
 
-$p = Start-Process $Exe -PassThru
-foreach ($i in 1..40) {
-    Start-Sleep -Milliseconds 500
-    $p.Refresh()
-    if ($p.HasExited -or $p.MainWindowHandle -ne 0) { break }
+function Fail($why) {
+    Get-Content "$env:TEMP\gui.log" -ErrorAction SilentlyContinue | Write-Host
+    throw $why
 }
-if ($p.HasExited) { throw "the window closed right away (exit code $($p.ExitCode))" }
-if ($p.MainWindowHandle -eq 0) { throw "no window after 20 seconds" }
+
+$p = Start-Process $Exe -PassThru -RedirectStandardError "$env:TEMP\gui.log"
+# By its title: the process also has small helper windows.
+foreach ($i in 1..60) {
+    Start-Sleep -Milliseconds 500
+    $h = [Win]::FindWindow([NullString]::Value, "CherryColaLLM")
+    if ($p.HasExited -or ($h -ne 0 -and [Win]::IsWindowVisible($h))) { break }
+}
+if ($p.HasExited) { Fail "the window closed right away (exit code $($p.ExitCode))" }
+if ($h -eq 0) { Fail "no window after 30 seconds" }
 Start-Sleep -Seconds 6
-[Win]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+[Win]::SetForegroundWindow($h) | Out-Null
 $r, $n = Save-Window $Out
-if ($n -lt 20) { throw "the window is blank" }
+if ($n -lt 20) { Fail "the window is blank" }
 # open the chat: the first row under "Today"
 [Win]::SetCursorPos($r.L + 90, $r.T + 243) | Out-Null
 Start-Sleep -Milliseconds 300
@@ -65,5 +73,5 @@ Start-Sleep -Milliseconds 300
 Start-Sleep -Seconds 2
 Save-Window ($Out -replace "\.png$", "-chat.png") | Out-Null
 $p.Refresh()
-if ($p.HasExited) { throw "the window crashed when a chat was opened (exit code $($p.ExitCode))" }
+if ($p.HasExited) { Fail "the window crashed when a chat was opened (exit code $($p.ExitCode))" }
 Stop-Process $p

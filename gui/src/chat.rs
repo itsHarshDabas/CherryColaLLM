@@ -485,7 +485,7 @@ impl App {
                     ui.add_space(18.0);
                     for k in 0..n {
                         let m = &self.chats[i].msgs[k];
-                        let hash = egui::util::hash((&m.text, &m.files, &m.error, m.secs.to_bits(), k + 1 == n));
+                        let hash = egui::util::hash((&m.text, &m.files, &m.error, &m.note, m.secs.to_bits(), k + 1 == n));
                         let seen = parsed.entry((id, k)).or_default();
                         if seen.hash != hash {
                             let body = split_sources(store::split_thinking(&m.text).1).0;
@@ -629,6 +629,10 @@ impl App {
                     act = Some(Act::Regenerate);
                 }
             }
+        }
+        if let Some(why) = m.note.as_deref().filter(|_| !live) {
+            ui.add_space(12.0);
+            ui.label(RichText::new(why).size(13.5).color(p.muted));
         }
         if !live && !body.is_empty() {
             ui.add_space(6.0);

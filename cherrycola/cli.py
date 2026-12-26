@@ -211,23 +211,40 @@ def _status_line(text: str) -> None:
 def _stream_answer(backend: str, cfg: config_mod.Config, model: str,
                    messages: list[dict[str, str]], show_thinking: bool,
                    settings: dict | None = None) -> str:
+    """Write the answer to stdout as it comes, and return it.
+
+    stderr says what is going on meanwhile, one "(...)" line per stage, and
+    "CherryColaLLM: ..." when the answer stopped at a length limit.
+    """
     stripper = be.ThinkStripper(keep=show_thinking)
     full: list[str] = []
-    for chunk in be.iter_chat_chunks(backend, cfg, model, messages,
-                                     settings, on_status=_status_line):
-        piece = stripper.feed(chunk)
-        if piece:
-            sys.stdout.write(piece)
-            sys.stdout.flush()
-            full.append(piece)
+    thinking, cut = False, ""
+    try:
+        for chunk in be.iter_chat_chunks(backend, cfg, model, messages,
+                                         settings, on_status=_status_line):
+            piece = stripper.feed(chunk)
+            if stripper.thinking and not thinking:
+                thinking = True
+                _status_line("Thinking…")
+            if piece:
+                sys.stdout.write(piece)
+                sys.stdout.flush()
+                full.append(piece)
+    except be.AnswerCut as exc:
+        cut = str(exc)
     tail = stripper.flush()
     if tail:
         sys.stdout.write(tail)
         sys.stdout.flush()
         full.append(tail)
+    answer = "".join(full)
+    if cut and not answer.strip():
+        raise be.BackendError(cut)  # it was still thinking: no answer at all
     sys.stdout.write("\n")
     sys.stdout.flush()
-    return "".join(full)
+    if cut:
+        _err(cut)
+    return answer
 
 
 def cmd_ask(args, cfg: config_mod.Config) -> int:
@@ -276,16 +293,39 @@ def _ask_temporarily(args, cfg: config_mod.Config, backend: str,
                 _err(f"could not unload {model}: {exc}")
 
 
+def _earlier(raw) -> list[dict]:
+    """The user and assistant messages of a JSON conversation."""
+    if not isinstance(raw, list):
+        raise ValueError("the history must be a list of messages")
+    return [{"role": m["role"], "content": str(m.get("content", ""))}
+            for m in raw if isinstance(m, dict)
+            and m.get("role") in ("user", "assistant")]
+
+
+def _chat_json(text: str) -> tuple[list[dict], str]:
+    """``ask --chat-json``: {"history": [...], "question": "..."}, which keeps
+    a private conversation off the command line and out of files."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"--chat-json needs JSON ({exc})") from None
+    if not isinstance(data, dict) or \
+            not isinstance(data.get("question"), str):
+        raise ValueError('--chat-json needs {"history": [...], '
+                         '"question": "..."}')
+    return _earlier(data.get("history") or []), data["question"].strip()
+
+
 def _turn_with_attachments(args, cfg: config_mod.Config, question: str):
     """(earlier messages from --history, this turn with --attach files in it)."""
     history: list[dict] = []
     if getattr(args, "history", None):
-        raw = json.loads(Path(args.history).read_text("utf-8"))
-        history = [{"role": m["role"], "content": str(m["content"])}
-                   for m in raw if m.get("role") in ("user", "assistant")]
+        history = _earlier(json.loads(Path(args.history).read_text("utf-8")))
     turn: dict = {"role": "user", "content": question}
     files = getattr(args, "attach", None) or []
     if files:
+        _status_line("Reading the attached file…" if len(files) == 1
+                     else f"Reading {len(files)} attached files…")
         att = attach.load(files, cfg.whisper_model)
         turn["content"] = att.text + question
         if att.images:
@@ -299,11 +339,15 @@ def cmd_ask_loaded(args, cfg: config_mod.Config, backend: str,
         question = sys.stdin.read().strip()
     else:
         question = " ".join(args.question).strip()
-    if not question:
-        _err("ask needs a question")
-        return EXIT_USAGE
     try:
+        earlier = []
+        if getattr(args, "chat_json", False):
+            earlier, question = _chat_json(question)
+        if not question:
+            _err("ask needs a question")
+            return EXIT_USAGE
         history, turn = _turn_with_attachments(args, cfg, question)
+        history = earlier + history
     except (attach.AttachError, ValueError, OSError) as exc:
         _err(str(exc))
         return EXIT_USAGE
@@ -335,6 +379,7 @@ def _answer_with_sources(question: str, args, cfg: config_mod.Config,
     """
     if history is None:
         history = [{"role": "system", "content": be.SYSTEM_PROMPT}]
+    _status_line("Searching the web…")
     try:
         results = web_mod.search(question, cfg)
         if not results:
@@ -344,6 +389,7 @@ def _answer_with_sources(question: str, args, cfg: config_mod.Config,
         results = []
     turn = turn or {"role": "user", "content": question}
     if results:
+        _status_line("Reading the results…")
         pages = web_mod.fetch_many([r.url for r in results[:cfg.web_pages]])
         grounded = web_mod.web_messages(question, results, pages)
         messages = grounded[:1] + history[1:] + [turn]
@@ -985,6 +1031,10 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--history", metavar="FILE",
                      help="JSON list of earlier {role, content} messages, "
                      "for apps that keep a conversation")
+    ask.add_argument("--chat-json", action="store_true",
+                     help="the question is JSON, {\"history\": [{role, "
+                     "content}], \"question\": \"...\"}, usually on stdin "
+                     "(the CottonCandy browser's Grace Chat uses this)")
     _add_run_options(ask)
 
     ask.add_argument("--temporary", action="store_true",
@@ -1238,6 +1288,7 @@ def run(argv: Sequence[str] | None = None,
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Console-script entry point (``[project.scripts]``)."""
+    osdeps.utf8_stdio()
     return run(argv)
 
 

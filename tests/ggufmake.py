@@ -11,7 +11,8 @@ def _s(text: str) -> bytes:
 
 
 def write(path, *, arch="llama", file_type=1, layers=4, embd=64, heads=4,
-          kv_heads=2, ctx=2048, tensor_type=1, ffn=128, vocab=32):
+          kv_heads=2, ctx=2048, tensor_type=1, ffn=128, vocab=32,
+          recurrent=()):
     kv = [
         ("general.architecture", 8, _s(arch)),
         ("general.name", 8, _s("test")),
@@ -27,7 +28,8 @@ def write(path, *, arch="llama", file_type=1, layers=4, embd=64, heads=4,
     ]
     tensors = [("token_embd.weight", [embd, vocab])]
     for i in range(layers):
-        tensors += [(f"blk.{i}.attn_q.weight", [embd, embd]),
+        kind = "ssm_out" if i in recurrent else "attn_k"
+        tensors += [(f"blk.{i}.{kind}.weight", [embd, embd]),
                     (f"blk.{i}.ffn_up.weight", [embd, ffn])]
     out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv))
     for key, vtype, value in kv:

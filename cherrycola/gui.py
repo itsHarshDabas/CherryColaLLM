@@ -492,10 +492,20 @@ class ChatWindow(Adw.ApplicationWindow):
                         first = time.monotonic()
                     chunks += 1
                     text += stripper.feed(chunk)
-                    GLib.idle_add(self._show, job, text, sources)
+                    if text:
+                        GLib.idle_add(self._show, job, text, sources)
+                    elif stripper.thinking:
+                        GLib.idle_add(self._status, job, "Thinking…")
             finally:
                 stream.close()
             text += stripper.flush()
+        except be.AnswerCut as exc:
+            text += stripper.flush()
+            if text.strip():  # keep it, and say why it ends there
+                GLib.idle_add(self.toast, str(exc))
+            GLib.idle_add(self._finish, job, text, sources,
+                          None if text.strip() else str(exc))
+            return
         except be.BackendError as exc:
             GLib.idle_add(self._finish, job, "", [], str(exc))
             return

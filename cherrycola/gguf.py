@@ -60,6 +60,9 @@ class ModelInfo:
     embedding_length: int = 0
     head_count: int = 0
     head_count_kv: int = 0
+    key_length: int = 0  # K and V size per head, 0 = embedding / heads
+    value_length: int = 0
+    kv_layers: int = 0  # layers with a K/V cache, 0 = all of them
     expert_count: int = 0
     parameters: int = 0
     split_count: int = 1
@@ -71,7 +74,7 @@ class ModelInfo:
         return bool(self.file_type) and self.file_type not in UNQUANTIZED
 
     def kv_bytes_per_token(self, cache_type: str = "f16") -> int:
-        """K and V for one token across all layers."""
+        """K and V for one token, across the layers that cache them."""
         if not (self.block_count and self.embedding_length
                 and self.head_count):
             return 0
@@ -80,7 +83,9 @@ class ModelInfo:
         per_elem = {"f32": 4, "f16": 2, "bf16": 2, "q8_0": 34 / 32,
                     "q5_1": 24 / 32, "q5_0": 22 / 32, "q4_1": 20 / 32,
                     "q4_0": 18 / 32, "iq4_nl": 18 / 32}.get(cache_type, 2)
-        return int(2 * self.block_count * kv_heads * head_dim * per_elem)
+        both = (self.key_length or head_dim) + (self.value_length or head_dim)
+        layers = self.kv_layers or self.block_count
+        return int(layers * kv_heads * both * per_elem)
 
 
 class _Reader:
@@ -163,9 +168,14 @@ def read_info(path: str | Path) -> ModelInfo:
         info.embedding_length = num("embedding_length")
         info.head_count = num("attention.head_count")
         info.head_count_kv = num("attention.head_count_kv")
+        info.key_length = num("attention.key_length")
+        info.value_length = num("attention.value_length")
         info.expert_count = num("expert_count")
         split = meta.get("split.count")
         info.split_count = int(split) if isinstance(split, int) and split else 1
+        # Hybrid models (Qwen 3.5, Mamba mixes) keep a small fixed state for
+        # most layers and a K/V cache only for the ones with real attention.
+        attention, recurrent = set(), set()
         for _ in range(n_tensors):
             name = r.string()
             dims = [r.unpack("<Q") for _ in range(r.unpack("<I"))]
@@ -182,6 +192,14 @@ def read_info(path: str | Path) -> ModelInfo:
                 info.other_bytes += size
             else:
                 info.layer_bytes[layer] = info.layer_bytes.get(layer, 0) + size
+                part = name.split(".", 2)[2]
+                if part.startswith(("ssm_", "time_mix_")):
+                    recurrent.add(layer)
+                elif part.startswith("attn_k."):
+                    attention.add(layer)
+        if recurrent:
+            info.kv_layers = len(info.layer_bytes) - len(
+                recurrent - attention)
         if not info.file_type:
             info.file_type = "unknown"
         return info

@@ -20,9 +20,12 @@ pub struct Msg {
     pub model: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub secs: f32,
-    /// Why the answer stopped early.
+    /// Why there's no answer, or only a part of one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Why a good answer ends where it does (a length limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -31,7 +34,7 @@ fn is_zero(v: &f32) -> bool {
 
 impl Msg {
     pub fn new(who: Who, text: impl Into<String>) -> Self {
-        Msg { who, text: text.into(), files: vec![], model: String::new(), secs: 0.0, error: None }
+        Msg { who, text: text.into(), files: vec![], model: String::new(), secs: 0.0, error: None, note: None }
     }
 }
 
