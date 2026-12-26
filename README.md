@@ -46,16 +46,25 @@ and LM Studio are optional. Engines installed to their usual folders are
 found even when they aren't on PATH. Same commands as
 on Linux (`cherrycolallm recommend`, `pull`, `ask`); settings are in
 `%APPDATA%\CherryCola\grace\`, models, chats and logs in
-`%LOCALAPPDATA%\CherryCola\`. The setup installs **CherryColaLLM**, a native window (Rust) with chats, model
-switching, a Models page (get by name, Hugging Face repo, link or file) and
-attachments: drop in images, documents (text, Word, Excel, PowerPoint, PDF),
-audio or video. **Model settings** (chat header or Ctrl+,) has the same settings as the
-Linux app: context length, GPU layers, sampling and the rest as sliders with safe limits
-and hover help, for one model or all of them, plus model folders, model tools (info,
-GPU/RAM plan, requantize, Hugging Face download, Ollama import) and every llama-server
-option, searchable. It drives the same `cherrycolallm` command, so it works with
-Ollama, llama.cpp and LM Studio. Images need a model that can see (gemma3,
-llava...); video needs `ffmpeg` and audio a transcriber (`whisper`), see
+`%LOCALAPPDATA%\CherryCola\`. The setup installs **CherryColaLLM**, a native window (Rust).
+
+- **Chat**: answers with tables, code and maths, web search with sources,
+  and attachments (drop in images, documents, audio or video). You can edit
+  a question and send it again, stop an answer, and keep reading other chats
+  while one is being written. Chats can be searched, pinned and renamed.
+- **Models**: get one by name, Hugging Face repo or link, or use a file or
+  folder where it is. The glass next to each model shows how much of your
+  graphics memory it fills; amber means it spills into RAM and is slower.
+- **Model settings** (Ctrl+,): the same settings as the Linux app. Context
+  length, GPU layers, sampling and the rest as sliders with safe limits and
+  hover help, for one model or all of them, plus model folders, model tools
+  (info, GPU/RAM plan, requantize, Hugging Face download, Ollama import) and
+  every llama-server option, searchable.
+- **Settings**: dark or light, text size, engine, default model.
+
+It drives the same `cherrycolallm` command, so it works with Ollama,
+llama.cpp and LM Studio. Images need a model that can see (gemma3, llava...);
+video needs `ffmpeg` and audio a transcriber (`whisper`), see
 `cherrycola/attach.py`. The GTK chat app stays for Linux.
 
 Or run from this directory with [uv](https://docs.astral.sh/uv/):
@@ -100,7 +109,7 @@ cherrycolallm ask --web "latest Arch news?"  # search the web, cite sources
 cherrycolallm search "latest Arch news" [--json]  # web results, no model
 cherrycolallm chat                         # interactive (/exit, /clear, /web, Ctrl+D)
 cherrycolallm status [--json]
-cherrycolallm models
+cherrycolallm models              # --json adds sizes and precision
 cherrycolallm recommend [--json]           # models that fit this PC, and the Ollama build for its GPU
 cherrycolallm pull [MODEL] [--use]         # through the selected engine; see "Getting models"
 cherrycolallm unload [-m MODEL | --all]    # free the model's memory now

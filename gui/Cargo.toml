@@ -2,6 +2,7 @@
 name = "cherrycolallm-gui"
 version = "1.1.0"
 edition = "2021"
+rust-version = "1.95"
 description = "CherryColaLLM: the native chat and model hub window"
 license = "MIT"
 
@@ -10,7 +11,11 @@ name = "cherrycolallm-gui"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
+# only the icons named in theme.rs end up in the exe
+egui-phosphor = { version = "0.15", default-features = false, features = ["subset"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.15"

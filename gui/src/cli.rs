@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 pub enum Event {
     Chunk(u64, String),
+    /// What the engine is doing before the first word (chat id, text).
+    Progress(u64, String),
     Done(u64, Option<String>),
     Models(Result<Value, String>),
     Status(Result<Value, String>),
@@ -293,6 +295,27 @@ pub fn change_all(tx: &Sender<Event>, ctx: &egui::Context, cmds: Vec<Vec<String>
         for (tag, args) in reload {
             let r = run_text(&args).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::String(t)));
             let _ = tx.send(Event::Data(tag, r));
+            ctx.request_repaint();
+        }
+    });
+}
+
+type Reload = (&'static [&'static str], fn(Result<Value, String>) -> Event);
+
+/// Run a command that changes something, report it as a note, then reload
+/// what it changed.
+pub fn change_then(tx: &Sender<Event>, ctx: &egui::Context, args: &[&str], reload: Vec<Reload>) {
+    let (tx, ctx, args) = (tx.clone(), ctx.clone(), strs(args));
+    std::thread::spawn(move || {
+        let note = match run_text(&args) {
+            Ok(t) => t.lines().next().unwrap_or("").to_string(),
+            Err(e) => format!("⚠ {e}"),
+        };
+        let _ = tx.send(Event::Note(note));
+        ctx.request_repaint();
+        for (args, make) in reload {
+            let r = run_text(&strs(args)).map(|t| serde_json::from_str::<Value>(&t).unwrap_or(Value::String(t)));
+            let _ = tx.send(make(r));
             ctx.request_repaint();
         }
     });
