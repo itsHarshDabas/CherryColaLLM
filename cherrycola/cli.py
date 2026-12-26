@@ -16,7 +16,8 @@ from typing import Sequence
 from . import attach
 from . import backends as be
 from . import config as config_mod
-from . import airllm, gguf, hardware, llamacpp, osdeps, profiles, routes
+from . import (airllm, gguf, hardware, library, llamacpp, osdeps, profiles,
+               routes)
 from . import web as web_mod
 
 __all__ = ["build_parser", "main", "run"]
@@ -482,12 +483,15 @@ def cmd_status(args, cfg: config_mod.Config) -> int:
 
 
 def cmd_models(args, cfg: config_mod.Config) -> int:
-    _ = args
     backend = be.resolve_backend(cfg)
     rc = ensure_running(backend, cfg)
     if rc != EXIT_OK:
         return rc
     try:
+        if args.json:
+            print(json.dumps({"backend": backend,
+                              "models": library.models(backend, cfg)}))
+            return EXIT_OK
         models = be.list_models(backend, cfg)
     except be.BackendError as exc:
         _err(str(exc) or "could not list models")
@@ -1076,7 +1080,9 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--json", action="store_true",
                         help="machine-readable JSON")
 
-    sub.add_parser("models", help="list installed models")
+    mods = sub.add_parser("models", help="list installed models")
+    mods.add_argument("--json", action="store_true",
+                      help="machine-readable JSON, with sizes")
 
     rec = sub.add_parser("recommend",
                          help="models and engine that suit this PC")
